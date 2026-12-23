@@ -1,0 +1,25 @@
+name = "leanquill"
+version = "0.1.0"
+description = "Typed SQL query builder and proved SQLite compiler for Lean 4"
+license = "Apache-2.0"
+defaultTargets = ["Leanquill", "LeanquillSqlite", "leanquill-demo"]
+testDriver = "leanquill_test"
+
+[[require]]
+name = "leansqlite"
+git = "https://github.com/leanprover/leansqlite"
+rev = "v4.35.0"
+
+[[lean_lib]]
+name = "Leanquill"
+
+[[lean_lib]]
+name = "LeanquillSqlite"
+
+[[lean_exe]]
+name = "leanquill-demo"
+root = "Main"
+
+[[lean_exe]]
+name = "leanquill_test"
+root = "TestMain"

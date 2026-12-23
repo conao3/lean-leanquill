@@ -1,0 +1,8 @@
+import Audit.Generators
+
+open Leanquill LeanquillAudit
+
+set_option assay.failOnHole true
+
+#assay encodeRow using decodeRow_map_encodeRow
+#assay decodeRow using decodeRow_map_encodeRow decodeRow_rejects_null_notNull decodeRow_arity_nil_cons decodeRow_arity_cons_nil

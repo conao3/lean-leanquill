@@ -1,0 +1,16 @@
+name = "leanquill_audit"
+defaultTargets = ["Audit"]
+license = "Apache-2.0"
+
+[[require]]
+name = "leanquill"
+path = ".."
+
+[[require]]
+name = "leanassay"
+git = "https://github.com/conao3/lean-leanassay"
+rev = "44daed079a085b56736f7193c6f2d856b3c6d05e"
+
+[[lean_lib]]
+name = "Audit"
+globs = ["Audit.+"]
