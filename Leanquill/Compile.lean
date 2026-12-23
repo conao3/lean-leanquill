@@ -18,6 +18,12 @@ def BinOp.toTokens : BinOp → List SqlToken
   | .mul => [.lex (.sym .star)]
   | .like => [.lex (.kw .like)]
 
+def AggOp.toKw : AggOp → Kw
+  | .count => .count
+  | .sum => .sum
+  | .min => .min
+  | .max => .max
+
 def intersperseComma : List (List SqlToken) → List SqlToken
   | [] => []
   | [x] => x
@@ -48,6 +54,10 @@ def emitExpr : RawExpr → List SqlToken
       emitParamList (hd :: tl) ++ [.lex (.sym .rparen), .lex (.sym .rparen)]
   | .boolLit true => [.lex (.kw .true)]
   | .boolLit false => [.lex (.kw .false)]
+  | .countAll =>
+    [.lex (.kw .count), .lex (.sym .lparen), .lex (.sym .star), .lex (.sym .rparen)]
+  | .agg op e =>
+    [.lex (.kw op.toKw), .lex (.sym .lparen)] ++ emitExpr e ++ [.lex (.sym .rparen)]
 
 def emitProj (p : RawProj) : List SqlToken :=
   emitExpr p.expr ++ [.lex (.kw .as), .lex (.ident p.alias)]
@@ -101,6 +111,14 @@ def emitWhere : Option RawExpr → List SqlToken
   | none => []
   | some w => [.lex (.kw .where)] ++ emitExpr w
 
+def emitGroupBy : List RawExpr → List SqlToken
+  | [] => []
+  | es => [.lex (.kw .group), .lex (.kw .by)] ++ emitExprList es
+
+def emitHaving : Option RawExpr → List SqlToken
+  | none => []
+  | some h => [.lex (.kw .having)] ++ emitExpr h
+
 def emitConflict : Option RawConflict → List SqlToken
   | none => []
   | some (.doNothing []) =>
@@ -129,6 +147,8 @@ def emitSelect (q : RawSelect) : List SqlToken :=
   [.lex (.kw .from), .lex (.ident q.fromTable), .lex (.kw .as), .lex (.ident q.fromAlias)] ++
   emitJoins q.joins ++
   emitWhere q.whereCond ++
+  emitGroupBy q.groupBy ++
+  emitHaving q.havingCond ++
   emitOrderClause q.orderBy ++
   emitLimitClause q.limitOffset
 
@@ -152,56 +172,92 @@ def emitDelete (q : RawDelete) : List SqlToken :=
     emitWhere q.whereCond ++
     emitReturning q.returning
 
-def emitColumnDef (c : ColumnDef) : List SqlToken :=
-  let tyKw := match c.sqlType.prim with | .int => Kw.integer | .text => Kw.text | .bool => Kw.integer
+/-- Column type keyword per dialect. SQLite `STRICT` tables store `Bool` as `INTEGER`. -/
+def Dialect.typeKw : Dialect → SqlPrim → Kw
+  | .sqlite, .int => .integer
+  | .sqlite, .text => .text
+  | .sqlite, .bool => .integer
+  | .postgres, .int => .bigint
+  | .postgres, .text => .text
+  | .postgres, .bool => .boolean
+
+/-- Tokens after the closing parenthesis of `CREATE TABLE`: `STRICT` for SQLite only. -/
+def Dialect.tableSuffix : Dialect → List SqlToken
+  | .sqlite => [.lex (.kw .strict)]
+  | .postgres => []
+
+def emitColumnDefFor (d : Dialect) (c : ColumnDef) : List SqlToken :=
   let constr :=
     match c.constraint with
     | .none => []
     | .primaryKey => [.lex (.kw .primary), .lex (.kw .key)]
     | .unique => [.lex (.kw .unique)]
   let nn := if c.sqlType.nullable then [] else [.lex (.kw .not), .lex (.kw .null)]
-  [.lex (.ident c.name), .lex (.kw tyKw)] ++ constr ++ nn
+  [.lex (.ident c.name), .lex (.kw (d.typeKw c.sqlType.prim))] ++ constr ++ nn
 
-def emitColumnDefList : List ColumnDef → List SqlToken
+def emitColumnDef : ColumnDef → List SqlToken :=
+  emitColumnDefFor .sqlite
+
+def emitColumnDefListFor (d : Dialect) : List ColumnDef → List SqlToken
   | [] => []
-  | [c] => emitColumnDef c
-  | c :: cs => emitColumnDef c ++ [.lex (.sym .comma)] ++ emitColumnDefList cs
+  | [c] => emitColumnDefFor d c
+  | c :: cs => emitColumnDefFor d c ++ [.lex (.sym .comma)] ++ emitColumnDefListFor d cs
 
-def emitCreateTable (q : RawCreateTable) : List SqlToken :=
+def emitColumnDefList : List ColumnDef → List SqlToken :=
+  emitColumnDefListFor .sqlite
+
+def emitCreateTableFor (d : Dialect) (q : RawCreateTable) : List SqlToken :=
   let ine := if q.ifNotExists then [.lex (.kw .if), .lex (.kw .not), .lex (.kw .exists)] else []
   [.lex (.kw .create), .lex (.kw .table)] ++ ine ++
     [.lex (.ident q.tableName), .lex (.sym .lparen)] ++
-    emitColumnDefList q.columns ++
-    [.lex (.sym .rparen), .lex (.kw .strict)]
+    emitColumnDefListFor d q.columns ++
+    [.lex (.sym .rparen)] ++ d.tableSuffix
 
-/-- Emit any `RawStmt` into a `List SqlToken`. -/
-def emitStmt : RawStmt → List SqlToken
+def emitCreateTable : RawCreateTable → List SqlToken :=
+  emitCreateTableFor .sqlite
+
+/-- Emit any `RawStmt` into a `List SqlToken` for dialect `d`.
+Only `CREATE TABLE` depends on the dialect. -/
+def emitStmtFor (d : Dialect) : RawStmt → List SqlToken
   | .select q => emitSelect q
   | .insert q => emitInsert q
   | .update q => emitUpdate q
   | .delete q => emitDelete q
-  | .createTable q => emitCreateTable q
+  | .createTable q => emitCreateTableFor d q
 
-/-- Compilation error reported when a raw statement violates validity or SQLite parameter limits. -/
+/-- Emit any `RawStmt` into a SQLite `List SqlToken`. -/
+def emitStmt : RawStmt → List SqlToken :=
+  emitStmtFor .sqlite
+
+/-- Compilation error reported when a raw statement violates validity or the parameter limit. -/
 inductive CompileError where
   | invalidStatement
   | tooManyParams (count limit : Nat)
   deriving DecidableEq, Repr
 
-/-- Compile a `RawStmt` into SQLite parameterized SQL with an explicit maximum parameter bound. -/
-def compileRawWithLimit (limit : Nat) (stmt : RawStmt) : Except CompileError CompiledSql :=
+/-- Compile a `RawStmt` into parameterized SQL for dialect `d` with an explicit maximum parameter bound. -/
+def compileRawWithLimitFor (d : Dialect) (limit : Nat) (stmt : RawStmt) :
+    Except CompileError CompiledSql :=
   if !validRawStmt stmt then
     .error .invalidStatement
   else
-    let assigned := assignSlots (emitStmt stmt)
+    let assigned := assignSlots (emitStmtFor d stmt)
     if assigned.2.length > limit then
       .error (.tooManyParams assigned.2.length limit)
     else
-      .ok ⟨renderPieces assigned.1, assigned.2⟩
+      .ok ⟨renderPiecesWith d assigned.1, assigned.2⟩
+
+/-- Compile a `RawStmt` into SQLite parameterized SQL with an explicit maximum parameter bound. -/
+def compileRawWithLimit : Nat → RawStmt → Except CompileError CompiledSql :=
+  compileRawWithLimitFor .sqlite
+
+/-- Compile a `RawStmt` for dialect `d`, enforcing validity and the dialect's parameter limit. -/
+def compileRawFor (d : Dialect) (stmt : RawStmt) : Except CompileError CompiledSql :=
+  compileRawWithLimitFor d d.maxParams stmt
 
 /-- Compile a `RawStmt` into SQLite parameterized SQL, enforcing validity and the 32,766 parameter limit. -/
-def compileRaw (stmt : RawStmt) : Except CompileError CompiledSql :=
-  compileRawWithLimit maxSqliteParams stmt
+def compileRaw : RawStmt → Except CompileError CompiledSql :=
+  compileRawFor .sqlite
 
 /-! ## Parameter order and erasure invariance theorems -/
 
@@ -241,6 +297,9 @@ theorem emitExpr_params (e : RawExpr) :
     simp [emitExpr, collectExprParams, tokenParams_append, tokenParams, ih, emitParamList_params]
   | boolLit b =>
     cases b <;> rfl
+  | countAll => rfl
+  | agg op e ih =>
+    simp [emitExpr, collectExprParams, tokenParams_append, tokenParams, ih]
 
 private theorem emitProjList_params (ps : List RawProj) :
     tokenParams (emitProjList ps) = collectProjsParams ps := by
@@ -313,6 +372,18 @@ private theorem emitWhere_params (w : Option RawExpr) :
   | none => rfl
   | some e => simp [emitWhere, tokenParams, emitExpr_params]
 
+private theorem emitGroupBy_params (es : List RawExpr) :
+    tokenParams (emitGroupBy es) = es.flatMap collectExprParams := by
+  cases es with
+  | nil => rfl
+  | cons e rest => simp [emitGroupBy, tokenParams, emitExprList_params]
+
+private theorem emitHaving_params (h : Option RawExpr) :
+    tokenParams (emitHaving h) = (h.map collectExprParams).getD [] := by
+  cases h with
+  | none => rfl
+  | some e => simp [emitHaving, tokenParams, emitExpr_params]
+
 private theorem emitReturning_params (ps : List RawProj) :
     tokenParams (emitReturning ps) = collectProjsParams ps := by
   cases ps with
@@ -347,38 +418,50 @@ private theorem emitLimitClause_params (lo : Option LimitOffset) :
     | none => simp [emitLimitClause, h, tokenParams]
     | some _ => simp [emitLimitClause, h, tokenParams]
 
-private theorem emitColumnDefList_params (cs : List ColumnDef) :
-    tokenParams (emitColumnDefList cs) = [] := by
+theorem emitColumnDefFor_params (d : Dialect) (c : ColumnDef) :
+    tokenParams (emitColumnDefFor d c) = [] := by
+  unfold emitColumnDefFor
+  cases c.constraint <;> cases c.sqlType.nullable <;> simp [tokenParams]
+
+private theorem emitColumnDefListFor_params (d : Dialect) (cs : List ColumnDef) :
+    tokenParams (emitColumnDefListFor d cs) = [] := by
   induction cs with
   | nil => rfl
   | cons c rest ih =>
-    have hc : tokenParams (emitColumnDef c) = [] := by
-      unfold emitColumnDef
-      cases c.sqlType.prim <;> cases c.constraint <;> cases c.sqlType.nullable <;>
-        simp [tokenParams]
+    have hc := emitColumnDefFor_params d c
     cases rest with
     | nil => exact hc
     | cons c2 rest2 =>
-      simp [emitColumnDefList, tokenParams_append, tokenParams, hc, ih]
+      simp [emitColumnDefListFor, tokenParams_append, tokenParams, hc, ih]
 
-theorem emitStmt_params (stmt : RawStmt) :
-    tokenParams (emitStmt stmt) = collectStmtParams stmt := by
+theorem emitCreateTableFor_params (d : Dialect) (q : RawCreateTable) :
+    tokenParams (emitCreateTableFor d q) = [] := by
+  cases h : q.ifNotExists <;> cases d <;>
+    simp [emitCreateTableFor, h, Dialect.tableSuffix, tokenParams_append, tokenParams,
+      emitColumnDefListFor_params]
+
+/-- Emitted parameter tokens appear in `collectStmtParams` order in every dialect. -/
+theorem emitStmtFor_params (d : Dialect) (stmt : RawStmt) :
+    tokenParams (emitStmtFor d stmt) = collectStmtParams stmt := by
   cases stmt with
   | select q =>
-    simp [emitStmt, emitSelect, collectStmtParams, collectSelectParams, tokenParams_append, tokenParams,
-      emitProjList_params, emitJoins_params, emitWhere_params, emitOrderClause_params, emitLimitClause_params]
+    simp [emitStmtFor, emitSelect, collectStmtParams, collectSelectParams, tokenParams_append, tokenParams,
+      emitProjList_params, emitJoins_params, emitWhere_params, emitGroupBy_params,
+      emitHaving_params, emitOrderClause_params, emitLimitClause_params]
   | insert q =>
-    simp [emitStmt, emitInsert, collectStmtParams, collectInsertParams, tokenParams_append, tokenParams,
+    simp [emitStmtFor, emitInsert, collectStmtParams, collectInsertParams, tokenParams_append, tokenParams,
       emitIdentList_params, emitExprList_params, emitConflict_params, emitReturning_params]
   | update q =>
-    simp [emitStmt, emitUpdate, collectStmtParams, collectUpdateParams, tokenParams_append, tokenParams,
+    simp [emitStmtFor, emitUpdate, collectStmtParams, collectUpdateParams, tokenParams_append, tokenParams,
       emitAssignList_params, emitWhere_params, emitReturning_params]
   | delete q =>
-    simp [emitStmt, emitDelete, collectStmtParams, collectDeleteParams, tokenParams_append, tokenParams,
+    simp [emitStmtFor, emitDelete, collectStmtParams, collectDeleteParams, tokenParams_append, tokenParams,
       emitWhere_params, emitReturning_params]
-  | createTable q =>
-    cases h : q.ifNotExists <;>
-      simp [emitStmt, emitCreateTable, h, collectStmtParams, tokenParams_append, tokenParams, emitColumnDefList_params]
+  | createTable q => exact emitCreateTableFor_params d q
+
+theorem emitStmt_params (stmt : RawStmt) :
+    tokenParams (emitStmt stmt) = collectStmtParams stmt :=
+  emitStmtFor_params .sqlite stmt
 
 private theorem emitParamList_erase (ps : List TypedParam) :
     emitParamList (ps.map TypedParam.erase) = (emitParamList ps).map eraseToken := by
@@ -404,6 +487,8 @@ theorem emitExpr_erase (e : RawExpr) :
     have hpl := emitParamList_erase (hd :: tl)
     simpa [eraseRawExpr, emitExpr, eraseToken, List.map_append, ih] using hpl
   | boolLit b => cases b <;> rfl
+  | countAll => rfl
+  | agg op e ih => simp [eraseRawExpr, emitExpr, eraseToken, List.map_append, ih]
 
 private theorem emitIdentList_map_erase (cs : List String) :
     (emitIdentList cs).map eraseToken = emitIdentList cs := by
@@ -480,6 +565,22 @@ private theorem emitWhere_erase (w : Option RawExpr) :
   | none => rfl
   | some e => simp [emitWhere, eraseToken, emitExpr_erase]
 
+private theorem emitGroupBy_erase (es : List RawExpr) :
+    emitGroupBy (es.map eraseRawExpr) = (emitGroupBy es).map eraseToken := by
+  cases es with
+  | nil => rfl
+  | cons e rest =>
+    change [SqlToken.lex (.kw .group), SqlToken.lex (.kw .by)] ++ emitExprList ((e :: rest).map eraseRawExpr) =
+      ([SqlToken.lex (.kw .group), SqlToken.lex (.kw .by)] ++ emitExprList (e :: rest)).map eraseToken
+    rw [emitExprList_erase]
+    simp [eraseToken]
+
+private theorem emitHaving_erase (h : Option RawExpr) :
+    emitHaving (h.map eraseRawExpr) = (emitHaving h).map eraseToken := by
+  cases h with
+  | none => rfl
+  | some e => simp [emitHaving, eraseToken, emitExpr_erase]
+
 private theorem emitReturning_erase (ps : List RawProj) :
     emitReturning (ps.map eraseRawProj) = (emitReturning ps).map eraseToken := by
   cases ps with
@@ -522,38 +623,37 @@ private theorem emitLimitClause_map_erase (lo : Option LimitOffset) :
     | none => simp [emitLimitClause, h, eraseToken]
     | some _ => simp [emitLimitClause, h, eraseToken]
 
-private theorem emitColumnDefList_map_erase (cs : List ColumnDef) :
-    (emitColumnDefList cs).map eraseToken = emitColumnDefList cs := by
-  induction cs with
+private theorem map_eraseToken_of_no_params (toks : List SqlToken) (h : tokenParams toks = []) :
+    toks.map eraseToken = toks := by
+  induction toks with
   | nil => rfl
-  | cons c rest ih =>
-    have hc : (emitColumnDef c).map eraseToken = emitColumnDef c := by
-      unfold emitColumnDef
-      cases c.sqlType.prim <;> cases c.constraint <;> cases c.sqlType.nullable <;>
-        simp [eraseToken]
-    cases rest with
-    | nil => exact hc
-    | cons c2 rest2 =>
-      simp [emitColumnDefList, eraseToken, List.map_append, hc, ih]
+  | cons t rest ih =>
+    cases t with
+    | lex l => simp [eraseToken, ih h]
+    | param p => simp [tokenParams] at h
 
-theorem emitStmt_erase (stmt : RawStmt) :
-    emitStmt (eraseRawStmt stmt) = (emitStmt stmt).map eraseToken := by
+theorem emitStmtFor_erase (d : Dialect) (stmt : RawStmt) :
+    emitStmtFor d (eraseRawStmt stmt) = (emitStmtFor d stmt).map eraseToken := by
   cases stmt with
   | select q =>
-    simp [emitStmt, eraseRawStmt, eraseRawSelect, emitSelect, eraseToken, List.map_append,
-      emitProjList_erase, emitJoins_erase, emitWhere_erase, emitOrderClause_erase, emitLimitClause_map_erase]
+    simp [emitStmtFor, eraseRawStmt, eraseRawSelect, emitSelect, eraseToken, List.map_append,
+      emitProjList_erase, emitJoins_erase, emitWhere_erase, emitGroupBy_erase,
+      emitHaving_erase, emitOrderClause_erase, emitLimitClause_map_erase]
   | insert q =>
-    simp [emitStmt, eraseRawStmt, eraseRawInsert, emitInsert, eraseToken, List.map_append,
+    simp [emitStmtFor, eraseRawStmt, eraseRawInsert, emitInsert, eraseToken, List.map_append,
       emitIdentList_map_erase, emitExprList_erase, emitConflict_erase, emitReturning_erase]
   | update q =>
-    simp [emitStmt, eraseRawStmt, eraseRawUpdate, emitUpdate, eraseToken, List.map_append,
+    simp [emitStmtFor, eraseRawStmt, eraseRawUpdate, emitUpdate, eraseToken, List.map_append,
       emitAssignList_erase, emitWhere_erase, emitReturning_erase]
   | delete q =>
-    simp [emitStmt, eraseRawStmt, eraseRawDelete, emitDelete, eraseToken, List.map_append,
+    simp [emitStmtFor, eraseRawStmt, eraseRawDelete, emitDelete, eraseToken, List.map_append,
       emitWhere_erase, emitReturning_erase]
   | createTable q =>
-    cases h : q.ifNotExists <;>
-      simp [emitStmt, eraseRawStmt, emitCreateTable, h, eraseToken, List.map_append, emitColumnDefList_map_erase]
+    exact (map_eraseToken_of_no_params _ (emitCreateTableFor_params d q)).symm
+
+theorem emitStmt_erase (stmt : RawStmt) :
+    emitStmt (eraseRawStmt stmt) = (emitStmt stmt).map eraseToken :=
+  emitStmtFor_erase .sqlite stmt
 
 private theorem tokenParams_map_erase (toks : List SqlToken) :
     tokenParams (toks.map eraseToken) = (tokenParams toks).map TypedParam.erase := by
@@ -561,76 +661,109 @@ private theorem tokenParams_map_erase (toks : List SqlToken) :
   | nil => rfl
   | cons t ts ih => cases t <;> simp [eraseToken, tokenParams, ih]
 
-/-- Non-interference: replacing all bound parameter values never changes the emitted SQL string
-or compilation outcome. Directly justifies prepared-statement caching keyed by `sql`. -/
-theorem compileRawWithLimit_erase_sql (limit : Nat) (stmt : RawStmt) :
-    (compileRawWithLimit limit (eraseRawStmt stmt)).map (·.sql) =
-      (compileRawWithLimit limit stmt).map (·.sql) := by
-  unfold compileRawWithLimit
-  rw [validRawStmt_erase, emitStmt_erase]
-  have hp : (assignSlots ((emitStmt stmt).map eraseToken)).1 = (assignSlots (emitStmt stmt)).1 :=
-    assignSlots_pieces_erase (emitStmt stmt)
-  have hlen : (assignSlots ((emitStmt stmt).map eraseToken)).2.length =
-      (assignSlots (emitStmt stmt)).2.length := by
+/-- Non-interference in every dialect: replacing all bound parameter values never changes the
+emitted SQL string or compilation outcome. Directly justifies prepared-statement caching keyed by `sql`. -/
+theorem compileRawWithLimitFor_erase_sql (d : Dialect) (limit : Nat) (stmt : RawStmt) :
+    (compileRawWithLimitFor d limit (eraseRawStmt stmt)).map (·.sql) =
+      (compileRawWithLimitFor d limit stmt).map (·.sql) := by
+  unfold compileRawWithLimitFor
+  rw [validRawStmt_erase, emitStmtFor_erase]
+  have hp : (assignSlots ((emitStmtFor d stmt).map eraseToken)).1 = (assignSlots (emitStmtFor d stmt)).1 :=
+    assignSlots_pieces_erase (emitStmtFor d stmt)
+  have hlen : (assignSlots ((emitStmtFor d stmt).map eraseToken)).2.length =
+      (assignSlots (emitStmtFor d stmt)).2.length := by
     rw [assignSlots_params, assignSlots_params, tokenParams_map_erase, List.length_map]
   cases hv : validRawStmt stmt
   · rfl
   · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hlen, hp]
     split <;> rfl
 
+theorem compileRawFor_erase_sql (d : Dialect) (stmt : RawStmt) :
+    (compileRawFor d (eraseRawStmt stmt)).map (·.sql) = (compileRawFor d stmt).map (·.sql) :=
+  compileRawWithLimitFor_erase_sql d d.maxParams stmt
+
+theorem compileRawWithLimit_erase_sql (limit : Nat) (stmt : RawStmt) :
+    (compileRawWithLimit limit (eraseRawStmt stmt)).map (·.sql) =
+      (compileRawWithLimit limit stmt).map (·.sql) :=
+  compileRawWithLimitFor_erase_sql .sqlite limit stmt
+
 theorem compileRaw_erase_sql (stmt : RawStmt) :
     (compileRaw (eraseRawStmt stmt)).map (·.sql) = (compileRaw stmt).map (·.sql) :=
-  compileRawWithLimit_erase_sql maxSqliteParams stmt
+  compileRawFor_erase_sql .sqlite stmt
 
 /-- Emitted parameters match `collectStmtParams` in exact left-to-right order (option-mapped form). -/
-theorem compileRawWithLimit_params_map (limit : Nat) (stmt : RawStmt) :
-    (compileRawWithLimit limit stmt).toOption.map (·.params) =
+theorem compileRawWithLimitFor_params_map (d : Dialect) (limit : Nat) (stmt : RawStmt) :
+    (compileRawWithLimitFor d limit stmt).toOption.map (·.params) =
       if validRawStmt stmt && (collectStmtParams stmt).length ≤ limit then
         some (collectStmtParams stmt)
       else
         none := by
-  unfold compileRawWithLimit
+  unfold compileRawWithLimitFor
   cases hv : validRawStmt stmt
   · rfl
   · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, Bool.true_and,
-      assignSlots_params, emitStmt_params]
+      assignSlots_params, emitStmtFor_params]
     by_cases hgt : (collectStmtParams stmt).length > limit
     · have hle : ¬((collectStmtParams stmt).length ≤ limit) := by omega
       simp [hgt, hle, Except.toOption]
     · have hle : (collectStmtParams stmt).length ≤ limit := by omega
       simp [hgt, hle, Except.toOption]
 
-/-- Emitted parameters match `collectStmtParams` in exact left-to-right order. -/
-theorem compileRaw_params (stmt : RawStmt) (c : CompiledSql)
-    (h : compileRaw stmt = .ok c) :
+theorem compileRawWithLimit_params_map (limit : Nat) (stmt : RawStmt) :
+    (compileRawWithLimit limit stmt).toOption.map (·.params) =
+      if validRawStmt stmt && (collectStmtParams stmt).length ≤ limit then
+        some (collectStmtParams stmt)
+      else
+        none :=
+  compileRawWithLimitFor_params_map .sqlite limit stmt
+
+/-- Emitted parameters match `collectStmtParams` in exact left-to-right order in every dialect. -/
+theorem compileRawFor_params (d : Dialect) (stmt : RawStmt) (c : CompiledSql)
+    (h : compileRawFor d stmt = .ok c) :
     c.params = collectStmtParams stmt := by
-  have hm := compileRawWithLimit_params_map maxSqliteParams stmt
-  unfold compileRaw at h
+  have hm := compileRawWithLimitFor_params_map d d.maxParams stmt
+  unfold compileRawFor at h
   rw [h] at hm
   simp only [Except.toOption, Option.map_some] at hm
   split at hm
   · exact Option.some.inj hm
   · cases hm
 
-/-- Biconditional acceptance criterion for `compileRawWithLimit`. -/
-theorem compileRawWithLimit_isOk_iff (limit : Nat) (stmt : RawStmt) :
-    (compileRawWithLimit limit stmt).isOk = true ↔
+theorem compileRaw_params (stmt : RawStmt) (c : CompiledSql)
+    (h : compileRaw stmt = .ok c) :
+    c.params = collectStmtParams stmt :=
+  compileRawFor_params .sqlite stmt c h
+
+/-- Biconditional acceptance criterion for `compileRawWithLimitFor`. -/
+theorem compileRawWithLimitFor_isOk_iff (d : Dialect) (limit : Nat) (stmt : RawStmt) :
+    (compileRawWithLimitFor d limit stmt).isOk = true ↔
       validRawStmt stmt = true ∧ (collectStmtParams stmt).length ≤ limit := by
-  unfold compileRawWithLimit
+  unfold compileRawWithLimitFor
   cases hv : validRawStmt stmt
   · simp [Except.isOk, Except.toBool]
   · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, true_and,
-      assignSlots_params, emitStmt_params]
+      assignSlots_params, emitStmtFor_params]
     by_cases hgt : (collectStmtParams stmt).length > limit
     · simp only [hgt, ↓reduceIte, Except.isOk, Except.toBool, Bool.false_eq_true, false_iff]
       omega
     · simp only [hgt, ↓reduceIte, Except.isOk, Except.toBool, true_iff]
       omega
 
+theorem compileRawWithLimit_isOk_iff (limit : Nat) (stmt : RawStmt) :
+    (compileRawWithLimit limit stmt).isOk = true ↔
+      validRawStmt stmt = true ∧ (collectStmtParams stmt).length ≤ limit :=
+  compileRawWithLimitFor_isOk_iff .sqlite limit stmt
+
+/-- Biconditional acceptance criterion for `compileRawFor` with the dialect's parameter limit. -/
+theorem compileRawFor_isOk_iff (d : Dialect) (stmt : RawStmt) :
+    (compileRawFor d stmt).isOk = true ↔
+      validRawStmt stmt = true ∧ (collectStmtParams stmt).length ≤ d.maxParams :=
+  compileRawWithLimitFor_isOk_iff d d.maxParams stmt
+
 /-- Biconditional acceptance criterion for `compileRaw`. -/
 theorem compileRaw_isOk_iff (stmt : RawStmt) :
     (compileRaw stmt).isOk = true ↔
       validRawStmt stmt = true ∧ (collectStmtParams stmt).length ≤ maxSqliteParams :=
-  compileRawWithLimit_isOk_iff maxSqliteParams stmt
+  compileRawFor_isOk_iff .sqlite stmt
 
 end Leanquill

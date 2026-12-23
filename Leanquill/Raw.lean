@@ -18,10 +18,19 @@ inductive BinOp where
   | like
   deriving DecidableEq, Repr, Inhabited
 
+/-- Aggregate functions taking one scalar argument. `COUNT(*)` is `RawExpr.countAll`. -/
+inductive AggOp where
+  | count
+  | sum
+  | min
+  | max
+  deriving DecidableEq, Repr, Inhabited
+
 /-- Type-erased, first-order SQL expression AST.
 Column references are always table-qualified (`alias.col`) to prevent SQLite's
 unqualified double-quoted string literal quirk.
-`inList` carries a non-empty parameter list `(head, tail)` so `IN ()` is unrepresentable. -/
+`inList` carries a non-empty parameter list `(head, tail)` so `IN ()` is unrepresentable.
+`validRawStmt` accepts `countAll` and `agg` only in `SELECT` projections, `HAVING`, and `ORDER BY`. -/
 inductive RawExpr where
   | col (tableAlias colName : String)
   | param (p : TypedParam)
@@ -32,7 +41,40 @@ inductive RawExpr where
   | coalesce (lhs rhs : RawExpr)
   | inList (e : RawExpr) (head : TypedParam) (tail : List TypedParam)
   | boolLit (b : Bool)
+  | countAll
+  | agg (op : AggOp) (arg : RawExpr)
   deriving DecidableEq, Repr, Inhabited
+
+/-- Whether an expression contains an aggregate function call. -/
+def RawExpr.hasAgg : RawExpr → Bool
+  | .col _ _ => false
+  | .param _ => false
+  | .bin _ l r => l.hasAgg || r.hasAgg
+  | .not e => e.hasAgg
+  | .isNull e => e.hasAgg
+  | .isNotNull e => e.hasAgg
+  | .coalesce l r => l.hasAgg || r.hasAgg
+  | .inList e _ _ => e.hasAgg
+  | .boolLit _ => false
+  | .countAll => true
+  | .agg _ _ => true
+
+/-- Whether every column reference outside an aggregate call is covered by the grouping `keys`,
+either directly or as part of a whole expression listed in `keys`. With no keys, no bare
+column is allowed, because an aggregate query over an empty table still returns one row whose
+bare columns are `NULL`. -/
+def RawExpr.groupedBy (keys : List RawExpr) : RawExpr → Bool
+  | .col a n => keys.contains (.col a n)
+  | .param _ => true
+  | .bin op l r => keys.contains (.bin op l r) || (groupedBy keys l && groupedBy keys r)
+  | .not e => keys.contains (.not e) || groupedBy keys e
+  | .isNull e => keys.contains (.isNull e) || groupedBy keys e
+  | .isNotNull e => keys.contains (.isNotNull e) || groupedBy keys e
+  | .coalesce l r => keys.contains (.coalesce l r) || (groupedBy keys l && groupedBy keys r)
+  | .inList e hd tl => keys.contains (.inList e hd tl) || groupedBy keys e
+  | .boolLit _ => true
+  | .countAll => true
+  | .agg _ _ => true
 
 inductive JoinKind where
   | inner
@@ -73,10 +115,28 @@ structure RawSelect where
   fromAlias : String
   joins : List RawJoin := []
   whereCond : Option RawExpr := none
+  groupBy : List RawExpr := []
+  havingCond : Option RawExpr := none
   projections : List RawProj
   orderBy : List RawOrder := []
   limitOffset : Option LimitOffset := none
   deriving DecidableEq, Repr, Inhabited
+
+/-- Whether a `SELECT` is evaluated per group: it has `GROUP BY`, `HAVING`, or an aggregate
+in its projections or `ORDER BY`. -/
+def RawSelect.isAggregate (q : RawSelect) : Bool :=
+  !q.groupBy.isEmpty || q.havingCond.isSome ||
+    q.projections.any (·.expr.hasAgg) || q.orderBy.any (·.expr.hasAgg)
+
+/-- Whether an aggregate query is well grouped: projections, `HAVING`, and `ORDER BY` use bare
+columns only through `GROUP BY` keys, and without `GROUP BY` an aggregate in `HAVING` or `ORDER BY`
+needs an aggregate projection (SQLite rejects the query otherwise). -/
+def RawSelect.isGrouped (q : RawSelect) : Bool :=
+  (!q.groupBy.isEmpty || q.projections.any (·.expr.hasAgg) ||
+    (q.havingCond.isNone && !q.orderBy.any (·.expr.hasAgg))) &&
+    q.projections.all (·.expr.groupedBy q.groupBy) &&
+    q.havingCond.all (·.groupedBy q.groupBy) &&
+    q.orderBy.all (·.expr.groupedBy q.groupBy)
 
 structure RawAssign where
   column : String
@@ -136,6 +196,8 @@ def eraseRawExpr : RawExpr → RawExpr
   | .coalesce l r => .coalesce (eraseRawExpr l) (eraseRawExpr r)
   | .inList e hd tl => .inList (eraseRawExpr e) hd.erase (tl.map TypedParam.erase)
   | .boolLit b => .boolLit b
+  | .countAll => .countAll
+  | .agg op e => .agg op (eraseRawExpr e)
 
 def eraseRawJoin (j : RawJoin) : RawJoin :=
   { j with onCond := eraseRawExpr j.onCond }
@@ -157,6 +219,8 @@ def eraseRawSelect (q : RawSelect) : RawSelect :=
   { q with
     joins := q.joins.map eraseRawJoin
     whereCond := q.whereCond.map eraseRawExpr
+    groupBy := q.groupBy.map eraseRawExpr
+    havingCond := q.havingCond.map eraseRawExpr
     projections := q.projections.map eraseRawProj
     orderBy := q.orderBy.map eraseRawOrder }
 
@@ -195,6 +259,8 @@ def collectExprParams : RawExpr → List TypedParam
   | .coalesce l r => collectExprParams l ++ collectExprParams r
   | .inList e hd tl => collectExprParams e ++ (hd :: tl)
   | .boolLit _ => []
+  | .countAll => []
+  | .agg _ e => collectExprParams e
 
 def collectProjsParams (ps : List RawProj) : List TypedParam :=
   ps.flatMap (fun p => collectExprParams p.expr)
@@ -217,6 +283,8 @@ def collectSelectParams (q : RawSelect) : List TypedParam :=
   collectProjsParams q.projections ++
   collectJoinsParams q.joins ++
   (q.whereCond.map collectExprParams).getD [] ++
+  q.groupBy.flatMap collectExprParams ++
+  (q.havingCond.map collectExprParams).getD [] ++
   collectOrdersParams q.orderBy
 
 def collectInsertParams (q : RawInsert) : List TypedParam :=
@@ -242,6 +310,7 @@ def collectStmtParams : RawStmt → List TypedParam
 
 /-! ## Structural validity of raw statements -/
 
+/-- Structural validity: every identifier is valid and aggregate calls are not nested. -/
 def validRawExpr : RawExpr → Bool
   | .col a n => validIdent a && validIdent n
   | .param _ => true
@@ -252,18 +321,44 @@ def validRawExpr : RawExpr → Bool
   | .coalesce l r => validRawExpr l && validRawExpr r
   | .inList e _ _ => validRawExpr e
   | .boolLit _ => true
+  | .countAll => true
+  | .agg _ e => validRawExpr e && !e.hasAgg
+
+/-- Valid expression free of aggregate calls, as required in `WHERE`, `ON`, `GROUP BY`,
+`INSERT` values, `SET`, and `RETURNING`. -/
+def validScalarExpr (e : RawExpr) : Bool :=
+  validRawExpr e && !e.hasAgg
+
+theorem validRawExpr_of_scalar {e : RawExpr} (h : validScalarExpr e = true) :
+    validRawExpr e = true := by
+  simp only [validScalarExpr, Bool.and_eq_true] at h
+  exact h.1
+
+theorem hasAgg_of_scalar {e : RawExpr} (h : validScalarExpr e = true) :
+    e.hasAgg = false := by
+  simp only [validScalarExpr, Bool.and_eq_true, Bool.not_eq_true'] at h
+  exact h.2
 
 def validRawJoin (j : RawJoin) : Bool :=
-  validIdent j.tableName && validIdent j.tableAlias && validRawExpr j.onCond
+  validIdent j.tableName && validIdent j.tableAlias && validScalarExpr j.onCond
 
 def validRawProj (p : RawProj) : Bool :=
   validIdent p.alias && validRawExpr p.expr
+
+/-- Valid `RETURNING` item: a valid projection without aggregate calls. -/
+def validRawReturning (p : RawProj) : Bool :=
+  validIdent p.alias && validScalarExpr p.expr
+
+theorem validRawProj_of_returning {p : RawProj} (h : validRawReturning p = true) :
+    validRawProj p = true := by
+  simp only [validRawReturning, validRawProj, Bool.and_eq_true] at h ⊢
+  exact ⟨h.1, validRawExpr_of_scalar h.2⟩
 
 def validRawOrder (o : RawOrder) : Bool :=
   validRawExpr o.expr
 
 def validRawAssign (a : RawAssign) : Bool :=
-  validIdent a.column && validRawExpr a.value
+  validIdent a.column && validScalarExpr a.value
 
 def validRawConflict : RawConflict → Bool
   | .doNothing cols => cols.all validIdent
@@ -275,7 +370,9 @@ def validRawSelect (q : RawSelect) : Bool :=
   !q.projections.isEmpty &&
   q.projections.all validRawProj &&
   q.joins.all validRawJoin &&
-  q.whereCond.all validRawExpr &&
+  q.whereCond.all validScalarExpr &&
+  q.groupBy.all validScalarExpr &&
+  q.havingCond.all validRawExpr &&
   q.orderBy.all validRawOrder
 
 def validRawInsert (q : RawInsert) : Bool :=
@@ -283,21 +380,21 @@ def validRawInsert (q : RawInsert) : Bool :=
   !q.columns.isEmpty &&
   q.columns.all validIdent &&
   q.columns.length == q.values.length &&
-  q.values.all validRawExpr &&
+  q.values.all validScalarExpr &&
   q.conflict.all validRawConflict &&
-  q.returning.all validRawProj
+  q.returning.all validRawReturning
 
 def validRawUpdate (q : RawUpdate) : Bool :=
   validIdent q.tableName &&
   !q.sets.isEmpty &&
   q.sets.all validRawAssign &&
-  q.whereCond.all validRawExpr &&
-  q.returning.all validRawProj
+  q.whereCond.all validScalarExpr &&
+  q.returning.all validRawReturning
 
 def validRawDelete (q : RawDelete) : Bool :=
   validIdent q.tableName &&
-  q.whereCond.all validRawExpr &&
-  q.returning.all validRawProj
+  q.whereCond.all validScalarExpr &&
+  q.returning.all validRawReturning
 
 def validRawCreateTable (q : RawCreateTable) : Bool :=
   validIdent q.tableName && validSchema q.columns
@@ -308,6 +405,16 @@ def validRawStmt : RawStmt → Bool
   | .update q => validRawUpdate q
   | .delete q => validRawDelete q
   | .createTable q => validRawCreateTable q
+
+theorem hasAgg_erase (e : RawExpr) : (eraseRawExpr e).hasAgg = e.hasAgg := by
+  induction e with
+  | bin op l r ihl ihr => simp [eraseRawExpr, RawExpr.hasAgg, ihl, ihr]
+  | coalesce l r ihl ihr => simp [eraseRawExpr, RawExpr.hasAgg, ihl, ihr]
+  | not e ih => simp [eraseRawExpr, RawExpr.hasAgg, ih]
+  | isNull e ih => simp [eraseRawExpr, RawExpr.hasAgg, ih]
+  | isNotNull e ih => simp [eraseRawExpr, RawExpr.hasAgg, ih]
+  | inList e hd tl ih => simp [eraseRawExpr, RawExpr.hasAgg, ih]
+  | _ => rfl
 
 theorem validRawExpr_erase (e : RawExpr) :
     validRawExpr (eraseRawExpr e) = validRawExpr e := by
@@ -321,40 +428,49 @@ theorem validRawExpr_erase (e : RawExpr) :
   | coalesce l r ihl ihr => simp [eraseRawExpr, validRawExpr, ihl, ihr]
   | inList e hd tl ih => simp [eraseRawExpr, validRawExpr, ih]
   | boolLit b => rfl
+  | countAll => rfl
+  | agg op e ih => simp [eraseRawExpr, validRawExpr, ih, hasAgg_erase]
+
+theorem validScalarExpr_erase (e : RawExpr) :
+    validScalarExpr (eraseRawExpr e) = validScalarExpr e := by
+  simp [validScalarExpr, validRawExpr_erase, hasAgg_erase]
 
 theorem validRawStmt_erase (stmt : RawStmt) :
     validRawStmt (eraseRawStmt stmt) = validRawStmt stmt := by
-  have hprojs : ∀ ps : List RawProj, (ps.map eraseRawProj).all validRawProj = ps.all validRawProj := by
+  have hrets : ∀ ps : List RawProj,
+      (ps.map eraseRawProj).all validRawReturning = ps.all validRawReturning := by
     intro ps
-    induction ps with
-    | nil => rfl
-    | cons p rest ih => simp [eraseRawProj, validRawProj, validRawExpr_erase, ih]
-  have hassigns : ∀ as : List RawAssign, (as.map eraseRawAssign).all validRawAssign = as.all validRawAssign := by
+    simp [List.all_map, Function.comp_def, eraseRawProj, validRawReturning, validScalarExpr_erase]
+    rfl
+  have hassigns : ∀ as : List RawAssign,
+      (as.map eraseRawAssign).all validRawAssign = as.all validRawAssign := by
     intro as
-    induction as with
-    | nil => rfl
-    | cons a rest ih => simp [eraseRawAssign, validRawAssign, validRawExpr_erase, ih]
-  have hopt : ∀ o : Option RawExpr, (o.map eraseRawExpr).all validRawExpr = o.all validRawExpr := by
+    simp [List.all_map, Function.comp_def, eraseRawAssign, validRawAssign, validScalarExpr_erase]
+    rfl
+  have hopt : ∀ o : Option RawExpr,
+      (o.map eraseRawExpr).all validScalarExpr = o.all validScalarExpr := by
     intro o
-    cases o with
-    | none => rfl
-    | some e => simp [validRawExpr_erase]
+    cases o <;> simp [validScalarExpr_erase]
+  have hexprs : ∀ es : List RawExpr,
+      (es.map eraseRawExpr).all validScalarExpr = es.all validScalarExpr := by
+    intro es
+    simp [List.all_map, Function.comp_def, validScalarExpr_erase]
   cases stmt with
   | select q =>
+    have hprojs : (q.projections.map eraseRawProj).all validRawProj = q.projections.all validRawProj := by
+      simp [List.all_map, Function.comp_def, eraseRawProj, validRawProj, validRawExpr_erase]
+      rfl
     have hjoins : (q.joins.map eraseRawJoin).all validRawJoin = q.joins.all validRawJoin := by
-      induction q.joins with
-      | nil => rfl
-      | cons j rest ih => simp [eraseRawJoin, validRawJoin, validRawExpr_erase, ih]
+      simp [List.all_map, Function.comp_def, eraseRawJoin, validRawJoin, validScalarExpr_erase]
+      rfl
     have horders : (q.orderBy.map eraseRawOrder).all validRawOrder = q.orderBy.all validRawOrder := by
-      induction q.orderBy with
-      | nil => rfl
-      | cons o rest ih => simp [eraseRawOrder, validRawOrder, validRawExpr_erase, ih]
-    simp [eraseRawStmt, eraseRawSelect, validRawStmt, validRawSelect, hprojs, hjoins, hopt, horders]
+      simp [List.all_map, Function.comp_def, eraseRawOrder, validRawOrder, validRawExpr_erase]
+      rfl
+    have hhaving : (q.havingCond.map eraseRawExpr).all validRawExpr = q.havingCond.all validRawExpr := by
+      cases q.havingCond <;> simp [validRawExpr_erase]
+    simp only [eraseRawStmt, eraseRawSelect, validRawStmt, validRawSelect, hprojs, hjoins, hopt,
+      hexprs, hhaving, horders, List.isEmpty_map]
   | insert q =>
-    have hvals : (q.values.map eraseRawExpr).all validRawExpr = q.values.all validRawExpr := by
-      induction q.values with
-      | nil => rfl
-      | cons e rest ih => simp [validRawExpr_erase, ih]
     have hconf : (q.conflict.map eraseRawConflict).all validRawConflict = q.conflict.all validRawConflict := by
       cases q.conflict with
       | none => rfl
@@ -362,11 +478,13 @@ theorem validRawStmt_erase (stmt : RawStmt) :
         cases c with
         | doNothing cols => rfl
         | doUpdate cols sets => simp [eraseRawConflict, validRawConflict, hassigns]
-    simp [eraseRawStmt, eraseRawInsert, validRawStmt, validRawInsert, hvals, hconf, hprojs]
+    simp only [eraseRawStmt, eraseRawInsert, validRawStmt, validRawInsert, hexprs, hconf, hrets,
+      List.length_map]
   | update q =>
-    simp [eraseRawStmt, eraseRawUpdate, validRawStmt, validRawUpdate, hassigns, hopt, hprojs]
+    simp only [eraseRawStmt, eraseRawUpdate, validRawStmt, validRawUpdate, hassigns, hopt, hrets,
+      List.isEmpty_map]
   | delete q =>
-    simp [eraseRawStmt, eraseRawDelete, validRawStmt, validRawDelete, hopt, hprojs]
+    simp only [eraseRawStmt, eraseRawDelete, validRawStmt, validRawDelete, hopt, hrets]
   | createTable q => rfl
 
 /-! ## Independent decidable type checker on RawExpr and RawSelect -/
@@ -380,6 +498,9 @@ inductive CheckError where
   | emptyProjections
   | invalidProjectionAlias (alias : String)
   | duplicateProjectionAlias (alias : String)
+  | nestedAggregate
+  | misplacedAggregate
+  | invalidGrouping
   deriving DecidableEq, Repr
 
 /-- Check a list of parameters in an `IN (...)` list against the target primitive type. -/
@@ -390,6 +511,14 @@ def checkInListParams (expected : SqlPrim) (anyNull : Bool) :
     if !p.wellTyped then .error (.invalidParam p)
     else if p.sqlType.prim != expected then .error (.typeMismatch expected p.sqlType.prim)
     else checkInListParams expected (anyNull || p.sqlType.nullable) rest
+
+/-- Result type of an aggregate over an argument of type `t`. `COUNT` never returns `NULL`;
+`SUM`, `MIN`, and `MAX` return `NULL` for a group without non-null input. -/
+def checkAggArg (t : SqlType) : AggOp → Except CheckError SqlType
+  | .count => .ok ⟨.int, false⟩
+  | .sum => if t.prim == .int then .ok ⟨.int, true⟩ else .error (.typeMismatch .int t.prim)
+  | .min => .ok ⟨t.prim, true⟩
+  | .max => .ok ⟨t.prim, true⟩
 
 /-- Type-check a `RawExpr` against a `Scope`, returning its inferred `SqlType`. -/
 def checkRawExpr (sc : Scope) : RawExpr → Except CheckError SqlType
@@ -441,6 +570,10 @@ def checkRawExpr (sc : Scope) : RawExpr → Except CheckError SqlType
     let te ← checkRawExpr sc e
     checkInListParams te.prim te.nullable (hd :: tl)
   | .boolLit _ => .ok ⟨.bool, false⟩
+  | .countAll => .ok ⟨.int, false⟩
+  | .agg op e => do
+    let t ← checkRawExpr sc e
+    if e.hasAgg then .error .nestedAggregate else checkAggArg t op
 
 /-- Check projection list against a `Scope` and compute the output `Schema`. -/
 def checkRawProjections (sc : Scope) : List RawProj → Except CheckError Schema
@@ -454,6 +587,7 @@ def checkRawProjections (sc : Scope) : List RawProj → Except CheckError Schema
 def checkRawJoins (sc : Scope) : List RawJoin → Except CheckError Unit
   | [] => .ok ()
   | j :: rest => do
+    if j.onCond.hasAgg then throw .misplacedAggregate
     let tj ← checkRawExpr sc j.onCond
     if tj.prim != .bool then throw (.typeMismatch .bool tj.prim)
     checkRawJoins sc rest
@@ -467,8 +601,23 @@ def checkRawOrders (sc : Scope) : List RawOrder → Except CheckError Unit
 def checkRawWhere (sc : Scope) : Option RawExpr → Except CheckError Unit
   | none => .ok ()
   | some w => do
+    if w.hasAgg then throw .misplacedAggregate
     let tw ← checkRawExpr sc w
     if tw.prim != .bool then throw (.typeMismatch .bool tw.prim)
+    .ok ()
+
+def checkRawGroupBy (sc : Scope) : List RawExpr → Except CheckError Unit
+  | [] => .ok ()
+  | e :: rest => do
+    if e.hasAgg then throw .misplacedAggregate
+    let _ ← checkRawExpr sc e
+    checkRawGroupBy sc rest
+
+def checkRawHaving (sc : Scope) : Option RawExpr → Except CheckError Unit
+  | none => .ok ()
+  | some h => do
+    let th ← checkRawExpr sc h
+    if th.prim != .bool then throw (.typeMismatch .bool th.prim)
     .ok ()
 
 /-- Type-check a `RawSelect` given its resolved `Scope`, returning the output `Schema`. -/
@@ -477,7 +626,10 @@ def checkRawSelect (sc : Scope) (q : RawSelect) : Except CheckError Schema := do
   if q.projections.isEmpty then throw .emptyProjections
   checkRawJoins sc q.joins
   checkRawWhere sc q.whereCond
+  checkRawGroupBy sc q.groupBy
+  checkRawHaving sc q.havingCond
   checkRawOrders sc q.orderBy
+  if q.isAggregate && !q.isGrouped then throw .invalidGrouping
   let out ← checkRawProjections sc q.projections
   if !uniqueNames (out.map (·.name)) then
     match out with

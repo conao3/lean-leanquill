@@ -6,8 +6,8 @@ namespace Leanquill
 
 This parser enforces qualified column references (`"alias"."col"`) in all expressions
 (unqualified `.ident` tokens are rejected in expression position) and recovers the
-exact `RawStmt` from `emitStmt` (modulo SQLite's `INTEGER` storage class for `Bool`
-columns in `CREATE TABLE ... STRICT`). -/
+exact `RawStmt` from `emitStmtFor d` in each dialect (modulo SQLite's `INTEGER` storage class
+for `Bool` columns in `CREATE TABLE ... STRICT`; PostgreSQL has a distinct `BOOLEAN` type). -/
 
 def parseBinOp : SqlToken → Option BinOp
   | .lex (.sym .eq) => some .eq
@@ -38,6 +38,11 @@ def parseParamListAux : Nat → List SqlToken → Option (TypedParam × List Typ
     | [] => some (hd, [], [])
   | _ + 1, _ => none
 
+/-- Finish an aggregate call after its argument by consuming the closing parenthesis. -/
+def closeAgg (op : AggOp) : Option (RawExpr × List SqlToken) → Option (RawExpr × List SqlToken)
+  | some (e, .lex (.sym .rparen) :: rem) => some (.agg op e, rem)
+  | _ => none
+
 def parseExprAux : Nat → List SqlToken → Option (RawExpr × List SqlToken)
   | 0, _ => none
   | _ + 1, .lex (.qcol a n) :: rest =>
@@ -56,6 +61,19 @@ def parseExprAux : Nat → List SqlToken → Option (RawExpr × List SqlToken)
       | some (r, .lex (.sym .rparen) :: rem) => some (.coalesce l r, rem)
       | _ => none
     | _ => none
+  | fuel + 1, .lex (.kw .count) :: .lex (.sym .lparen) :: tok :: rest =>
+    if tok == .lex (.sym .star) then
+      match rest with
+      | .lex (.sym .rparen) :: rem => some (.countAll, rem)
+      | _ => none
+    else
+      closeAgg .count (parseExprAux fuel (tok :: rest))
+  | fuel + 1, .lex (.kw .sum) :: .lex (.sym .lparen) :: rest =>
+    closeAgg .sum (parseExprAux fuel rest)
+  | fuel + 1, .lex (.kw .min) :: .lex (.sym .lparen) :: rest =>
+    closeAgg .min (parseExprAux fuel rest)
+  | fuel + 1, .lex (.kw .max) :: .lex (.sym .lparen) :: rest =>
+    closeAgg .max (parseExprAux fuel rest)
   | fuel + 1, .lex (.sym .lparen) :: rest =>
     match parseExprAux fuel rest with
     | none => none
@@ -220,6 +238,26 @@ def parseWhereAux (fuel : Nat) : List SqlToken → Option (Option RawExpr × Lis
     else
       some (none, tok :: rest)
 
+def parseGroupByAux (fuel : Nat) : List SqlToken → Option (List RawExpr × List SqlToken)
+  | [] => some ([], [])
+  | tok :: rest =>
+    if tok == .lex (.kw .group) then
+      match rest with
+      | .lex (.kw .by) :: r => parseExprListAux fuel r
+      | _ => none
+    else
+      some ([], tok :: rest)
+
+def parseHavingAux (fuel : Nat) : List SqlToken → Option (Option RawExpr × List SqlToken)
+  | [] => some (none, [])
+  | tok :: rest =>
+    if tok == .lex (.kw .having) then
+      match parseExprAux fuel rest with
+      | some (h, rem) => some (some h, rem)
+      | none => none
+    else
+      some (none, tok :: rest)
+
 def parseReturningAux (fuel : Nat) : List SqlToken → Option (List RawProj × List SqlToken)
   | [] => some ([], [])
   | tok :: rest =>
@@ -249,15 +287,20 @@ def parseConflictAux (fuel : Nat) : List SqlToken → Option (Option RawConflict
     else
       some (none, tok :: rest0)
 
-def parseColumnDef : List SqlToken → Option (ColumnDef × List SqlToken)
+/-- Column type denoted by a type keyword in dialect `d`. -/
+def Dialect.parseTypeKw : Dialect → Kw → Option SqlPrim
+  | .sqlite, .integer => some .int
+  | .sqlite, .text => some .text
+  | .postgres, .bigint => some .int
+  | .postgres, .text => some .text
+  | .postgres, .boolean => some .bool
+  | _, _ => none
+
+def parseColumnDefFor (d : Dialect) : List SqlToken → Option (ColumnDef × List SqlToken)
   | .lex (.ident name) :: .lex (.kw tyKw) :: rest =>
     if !validIdent name then none
     else
-      let prim? := match tyKw with
-        | .integer => some SqlPrim.int
-        | .text => some SqlPrim.text
-        | _ => none
-      match prim? with
+      match d.parseTypeKw tyKw with
       | none => none
       | some prim =>
         let (constr, rest1) :=
@@ -286,16 +329,20 @@ def parseColumnDef : List SqlToken → Option (ColumnDef × List SqlToken)
         some (⟨name, ⟨prim, nullable⟩, constr⟩, rest2)
   | _ => none
 
-def parseColumnDefListAux : Nat → List SqlToken → Option (List ColumnDef × List SqlToken)
+/-- SQLite specialization of `parseColumnDefFor`. -/
+def parseColumnDef : List SqlToken → Option (ColumnDef × List SqlToken) :=
+  parseColumnDefFor .sqlite
+
+def parseColumnDefListAux (d : Dialect) : Nat → List SqlToken → Option (List ColumnDef × List SqlToken)
   | 0, _ => none
   | fuel + 1, toks =>
-    match parseColumnDef toks with
+    match parseColumnDefFor d toks with
     | none => none
     | some (c, rest) =>
       match rest with
       | tok :: rest' =>
         if tok == .lex (.sym .comma) then
-          match parseColumnDefListAux fuel rest' with
+          match parseColumnDefListAux d fuel rest' with
           | some (cs, rem) => some (c :: cs, rem)
           | none => none
         else
@@ -319,8 +366,8 @@ def parseLimitClauseAux : List SqlToken → Option LimitOffset × List SqlToken
     (some (LimitOffset.mk lim none), r)
   | r => (none, r)
 
-/-- Independent SQL token-stream parser recovering `RawStmt` from emitted tokens. -/
-def parseStmt (toks : List SqlToken) : Option RawStmt :=
+/-- Independent SQL token-stream parser recovering `RawStmt` from tokens emitted for dialect `d`. -/
+def parseStmtFor (d : Dialect) (toks : List SqlToken) : Option RawStmt :=
   let fuel := toks.length + 1
   match toks with
   | .lex (.kw .select) :: rest =>
@@ -334,13 +381,19 @@ def parseStmt (toks : List SqlToken) : Option RawStmt :=
           match parseWhereAux fuel rest2 with
           | none => none
           | some (whereCond, rest3) =>
-            match parseOrderClauseAux fuel rest3 with
+            match parseGroupByAux fuel rest3 with
             | none => none
-            | some (orders, rest4) =>
-              let (limOff, rest5) := parseLimitClauseAux rest4
-              match rest5 with
-              | [] => some (.select ⟨ft, fa, joins, whereCond, projs, orders, limOff⟩)
-              | _ => none
+            | some (groups, rest4) =>
+              match parseHavingAux fuel rest4 with
+              | none => none
+              | some (having, rest5) =>
+                match parseOrderClauseAux fuel rest5 with
+                | none => none
+                | some (orders, rest6) =>
+                  let (limOff, rest7) := parseLimitClauseAux rest6
+                  match rest7 with
+                  | [] => some (.select ⟨ft, fa, joins, whereCond, groups, having, projs, orders, limOff⟩)
+                  | _ => none
     | _ => none
   | .lex (.kw .insert) :: .lex (.kw .into) :: .lex (.ident t) :: .lex (.sym .lparen) :: rest =>
     if !validIdent t then none
@@ -386,23 +439,46 @@ def parseStmt (toks : List SqlToken) : Option RawStmt :=
     | .lex (.ident t) :: .lex (.sym .lparen) :: rest2 =>
       if !validIdent t then none
       else
-        match parseColumnDefListAux fuel rest2 with
-        | some (cols, [.lex (.sym .rparen), .lex (.kw .strict)]) =>
-          some (.createTable ⟨t, ine, cols⟩)
+        match parseColumnDefListAux d fuel rest2 with
+        | some (cols, .lex (.sym .rparen) :: suffix) =>
+          if suffix = d.tableSuffix then some (.createTable ⟨t, ine, cols⟩) else none
         | _ => none
     | _ => none
   | _ => none
 
-/-- Normalize `CREATE TABLE` `Bool` column types to their SQLite STRICT storage class (`INTEGER`).
-Identity on all `SELECT`, `INSERT`, `UPDATE`, and `DELETE` statements. -/
+/-- Independent parser for SQLite token streams. -/
+def parseStmt : List SqlToken → Option RawStmt :=
+  parseStmtFor .sqlite
+
+/-- Normalize `CREATE TABLE` `Bool` column types to their SQLite STRICT storage class (`INTEGER`). -/
 def ColumnDef.sqliteDdlNorm (c : ColumnDef) : ColumnDef :=
   match c.sqlType.prim with
   | .bool => { c with sqlType := ⟨.int, c.sqlType.nullable⟩ }
   | _ => c
 
-def RawStmt.sqliteDdlNorm : RawStmt → RawStmt
-  | .createTable q => .createTable { q with columns := q.columns.map ColumnDef.sqliteDdlNorm }
+/-- The column definition denoted by the DDL emitted for `c` in dialect `d`.
+Identity for PostgreSQL. -/
+def ColumnDef.ddlNormFor : Dialect → ColumnDef → ColumnDef
+  | .sqlite, c => c.sqliteDdlNorm
+  | .postgres, c => c
+
+/-- Normalize `CREATE TABLE` column types to the types denoted by the emitted DDL.
+Identity on all `SELECT`, `INSERT`, `UPDATE`, and `DELETE` statements. -/
+def RawStmt.ddlNormFor (d : Dialect) : RawStmt → RawStmt
+  | .createTable q => .createTable { q with columns := q.columns.map (ColumnDef.ddlNormFor d) }
   | stmt => stmt
+
+/-- SQLite specialization of `RawStmt.ddlNormFor`. -/
+def RawStmt.sqliteDdlNorm : RawStmt → RawStmt :=
+  RawStmt.ddlNormFor .sqlite
+
+/-- PostgreSQL DDL distinguishes every column type, so normalization is the identity. -/
+theorem RawStmt.ddlNormFor_postgres (stmt : RawStmt) : stmt.ddlNormFor .postgres = stmt := by
+  cases stmt with
+  | createTable q =>
+    have h : ColumnDef.ddlNormFor .postgres = id := rfl
+    simp [RawStmt.ddlNormFor, h]
+  | _ => rfl
 
 /-! ## Parse-back round-trip proofs -/
 
@@ -442,6 +518,16 @@ theorem emitExpr_length_pos (e : RawExpr) : 1 ≤ (emitExpr e).length := by
   | coalesce _ _ => simp [emitExpr]
   | inList _ _ _ => simp [emitExpr]
   | boolLit b => cases b <;> simp [emitExpr]
+  | countAll => simp [emitExpr]
+  | agg _ _ => simp [emitExpr]
+
+/-- No emitted expression starts with `*`, so `COUNT(*)` and `COUNT(e)` are distinguishable. -/
+private theorem emitExpr_head_not_star (e : RawExpr) (rest : List SqlToken) :
+    ∃ tok toks, emitExpr e ++ rest = tok :: toks ∧ (tok == .lex (.sym .star)) = false := by
+  cases e with
+  | boolLit b => cases b <;> exact ⟨_, _, rfl, rfl⟩
+  | agg op _ => cases op <;> exact ⟨_, _, rfl, rfl⟩
+  | _ => exact ⟨_, _, rfl, rfl⟩
 
 theorem parseExprAux_emit (e : RawExpr) (rest : List SqlToken) (fuel : Nat)
     (hv : validRawExpr e = true)
@@ -530,6 +616,43 @@ theorem parseExprAux_emit (e : RawExpr) (rest : List SqlToken) (fuel : Nat)
          rw [ihl _ f hv.1 hll];
          simp only [parseBinOp, ihr _ f hv.2 hlr])
 
+  | countAll =>
+    cases fuel with
+    | zero => simp [emitExpr] at hfuel
+    | succ f => rfl
+  | agg op e ih =>
+    cases fuel with
+    | zero => simp [emitExpr] at hfuel
+    | succ f =>
+      simp only [validRawExpr, Bool.and_eq_true] at hv
+      have hle : (emitExpr e).length ≤ f := by
+        simp only [emitExpr, List.length_append, List.length_cons, List.length_nil] at hfuel
+        omega
+      have hih := ih (.lex (.sym .rparen) :: rest) f hv.1 hle
+      cases op with
+      | count =>
+        rcases emitExpr_head_not_star e (.lex (.sym .rparen) :: rest) with ⟨tok, toks, heq, hne⟩
+        simp only [emitExpr, AggOp.toKw, List.append_assoc, List.cons_append, List.nil_append]
+        rw [heq] at hih ⊢
+        simp only [parseExprAux, hne, Bool.false_eq_true, ↓reduceIte, hih, closeAgg]
+      | _ =>
+        simp only [emitExpr, AggOp.toKw, List.append_assoc, List.cons_append, List.nil_append,
+          parseExprAux, hih, closeAgg]
+
+private theorem all_validRawExpr_of_scalar {es : List RawExpr}
+    (h : es.all validScalarExpr = true) : es.all validRawExpr = true :=
+  List.all_eq_true.mpr fun e hm => validRawExpr_of_scalar (List.all_eq_true.mp h e hm)
+
+private theorem opt_validRawExpr_of_scalar {w : Option RawExpr}
+    (h : w.all validScalarExpr = true) : w.all validRawExpr = true := by
+  cases w with
+  | none => rfl
+  | some e => exact validRawExpr_of_scalar (by simpa using h)
+
+private theorem all_validRawProj_of_returning {ps : List RawProj}
+    (h : ps.all validRawReturning = true) : ps.all validRawProj = true :=
+  List.all_eq_true.mpr fun p hm => validRawProj_of_returning (List.all_eq_true.mp h p hm)
+
 private theorem parseProjListAux_emit (ps : List RawProj) (rest : List SqlToken) (fuel : Nat)
     (hne : ps ≠ [])
     (hv : ps.all validRawProj = true)
@@ -605,7 +728,7 @@ private theorem parseJoinsAux_emit (js : List RawJoin) (rest : List SqlToken) (f
       | inner =>
         simp only [emitJoins, emitJoin, hk, List.append_assoc, List.cons_append, List.nil_append,
           parseJoinsAux, beq_self_eq_true, ↓reduceIte, hvj.1.1, hvj.1.2, Bool.and_self]
-        rw [parseExprAux_emit j.onCond (emitJoins tail ++ rest) f hvj.2 hle]
+        rw [parseExprAux_emit j.onCond (emitJoins tail ++ rest) f (validRawExpr_of_scalar hvj.2) hle]
         simp only [ih f hvtail hlt]
         cases j; cases hk; rfl
       | left =>
@@ -613,7 +736,7 @@ private theorem parseJoinsAux_emit (js : List RawJoin) (rest : List SqlToken) (f
         simp only [emitJoins, emitJoin, hk, List.append_assoc, List.cons_append, List.nil_append,
           parseJoinsAux, hneIL, Bool.false_eq_true, beq_self_eq_true, ↓reduceIte, hvj.1.1, hvj.1.2,
           Bool.and_self]
-        rw [parseExprAux_emit j.onCond (emitJoins tail ++ rest) f hvj.2 hle]
+        rw [parseExprAux_emit j.onCond (emitJoins tail ++ rest) f (validRawExpr_of_scalar hvj.2) hle]
         simp only [ih f hvtail hlt]
         cases j; cases hk; rfl
 
@@ -795,6 +918,47 @@ private theorem parseExprListAux_emit (es : List RawExpr) (rest : List SqlToken)
         rw [parseExprAux_emit e (.lex (.sym .comma) :: (emitExprList (e2 :: es2) ++ rest)) f hv.1 hle]
         simp only [beq_self_eq_true, ↓reduceIte, ih f (by simp) hv.2 hlt]
 
+private theorem parseGroupByAux_emit (es : List RawExpr) (rest : List SqlToken) (fuel : Nat)
+    (hv : es.all validRawExpr = true)
+    (hnextGroup : rest.head? ≠ some (.lex (.kw .group)))
+    (hnextComma : rest.head? ≠ some (.lex (.sym .comma)))
+    (hfuel : (emitGroupBy es).length + 1 ≤ fuel) :
+    parseGroupByAux fuel (emitGroupBy es ++ rest) = some (es, rest) := by
+  cases es with
+  | nil =>
+    cases rest with
+    | nil => rfl
+    | cons r rs =>
+      have hno : (r == .lex (.kw .group)) = false := beq_false_of_ne (fun h => hnextGroup (by simp [h]))
+      simp [emitGroupBy, parseGroupByAux, hno]
+  | cons e tail =>
+    have hlt : (emitExprList (e :: tail)).length + 1 ≤ fuel := by
+      simp only [emitGroupBy, List.length_append, List.length_cons, List.length_nil] at hfuel
+      omega
+    simp only [emitGroupBy, List.cons_append, List.nil_append, parseGroupByAux,
+      beq_self_eq_true, ↓reduceIte]
+    exact parseExprListAux_emit (e :: tail) rest fuel (by simp) hv hnextComma hlt
+
+private theorem parseHavingAux_emit (h : Option RawExpr) (rest : List SqlToken) (fuel : Nat)
+    (hv : h.all validRawExpr = true)
+    (hnext : rest.head? ≠ some (.lex (.kw .having)))
+    (hfuel : (emitHaving h).length ≤ fuel) :
+    parseHavingAux fuel (emitHaving h ++ rest) = some (h, rest) := by
+  cases h with
+  | none =>
+    cases rest with
+    | nil => rfl
+    | cons r rs =>
+      have hnw : (r == .lex (.kw .having)) = false := beq_false_of_ne (fun h => hnext (by simp [h]))
+      simp [emitHaving, parseHavingAux, hnw]
+  | some e =>
+    have hve : validRawExpr e = true := by simpa using hv
+    have hle : (emitExpr e).length ≤ fuel := by
+      simp only [emitHaving, List.length_append, List.length_cons, List.length_nil] at hfuel
+      omega
+    simp only [emitHaving, List.cons_append, List.nil_append, parseHavingAux, beq_self_eq_true, ↓reduceIte]
+    rw [parseExprAux_emit e rest fuel hve hle]
+
 private theorem parseAssignListAux_emit (as : List RawAssign) (rest : List SqlToken) (fuel : Nat)
     (hne : as ≠ [])
     (hv : as.all validRawAssign = true)
@@ -817,7 +981,7 @@ private theorem parseAssignListAux_emit (as : List RawAssign) (rest : List SqlTo
           omega
         simp only [emitAssignList, emitAssign, List.cons_append, List.nil_append,
           parseAssignListAux, hva.1, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-        rw [parseExprAux_emit a.value rest f hva.2 hle]
+        rw [parseExprAux_emit a.value rest f (validRawExpr_of_scalar hva.2) hle]
         cases rest with
         | nil => cases a; rfl
         | cons r rs =>
@@ -833,7 +997,7 @@ private theorem parseAssignListAux_emit (as : List RawAssign) (rest : List SqlTo
           omega
         simp only [emitAssignList, emitAssign, List.append_assoc, List.cons_append, List.nil_append,
           parseAssignListAux, hva.1, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-        rw [parseExprAux_emit a.value (.lex (.sym .comma) :: (emitAssignList (a2 :: as2) ++ rest)) f hva.2 hle]
+        rw [parseExprAux_emit a.value (.lex (.sym .comma) :: (emitAssignList (a2 :: as2) ++ rest)) f (validRawExpr_of_scalar hva.2) hle]
         simp only [beq_self_eq_true, ↓reduceIte, ih f (by simp) hvtail hlt]
 
 private theorem parseReturningAux_emit (ps : List RawProj) (fuel : Nat)
@@ -892,37 +1056,39 @@ private theorem parseConflictAux_emit (c : Option RawConflict) (rest : List SqlT
       rw [parseIdentListAux_emit cols (.lex (.sym .rparen) :: .lex (.kw .do) :: .lex (.kw .update) :: .lex (.kw .set) :: (emitAssignList sets ++ rest)) fuel hneC hv.1.1.2 (by simp) hlc]
       simp only [parseAssignListAux_emit sets rest fuel hneS hv.2 hnextComma hls]
 
-private theorem parseColumnDef_emit (c : ColumnDef) (rest : List SqlToken)
+theorem parseColumnDefFor_emit (d : Dialect) (c : ColumnDef) (rest : List SqlToken)
     (hv : validIdent c.name = true)
     (hnext : rest.head? ≠ some (.lex (.kw .primary)) ∧
              rest.head? ≠ some (.lex (.kw .unique)) ∧
              rest.head? ≠ some (.lex (.kw .not))) :
-    parseColumnDef (emitColumnDef c ++ rest) = some (c.sqliteDdlNorm, rest) := by
+    parseColumnDefFor d (emitColumnDefFor d c ++ rest) = some (c.ddlNormFor d, rest) := by
   cases c with
   | mk nm st ct =>
     cases st with
     | mk pr nb =>
       cases rest with
       | nil =>
-        cases pr <;> cases ct <;> cases nb <;>
-          simp [emitColumnDef, parseColumnDef, ColumnDef.sqliteDdlNorm, hv]
+        cases d <;> cases pr <;> cases ct <;> cases nb <;>
+          simp [emitColumnDefFor, parseColumnDefFor, Dialect.typeKw, Dialect.parseTypeKw,
+            ColumnDef.ddlNormFor, ColumnDef.sqliteDdlNorm, hv]
       | cons r rs =>
         have h1 : (r == .lex (.kw .primary)) = false := beq_false_of_ne (fun h => hnext.1 (by simp [h]))
         have h2 : (r == .lex (.kw .unique)) = false := beq_false_of_ne (fun h => hnext.2.1 (by simp [h]))
         have h3 : (r == .lex (.kw .not)) = false := beq_false_of_ne (fun h => hnext.2.2 (by simp [h]))
-        cases pr <;> cases ct <;> cases nb <;>
-          simp [emitColumnDef, parseColumnDef, ColumnDef.sqliteDdlNorm, hv, h1, h2, h3]
+        cases d <;> cases pr <;> cases ct <;> cases nb <;>
+          simp [emitColumnDefFor, parseColumnDefFor, Dialect.typeKw, Dialect.parseTypeKw,
+            ColumnDef.ddlNormFor, ColumnDef.sqliteDdlNorm, hv, h1, h2, h3]
 
-private theorem parseColumnDefListAux_emit (cs : List ColumnDef) (rest : List SqlToken) (fuel : Nat)
+private theorem parseColumnDefListAux_emit (d : Dialect) (cs : List ColumnDef) (rest : List SqlToken) (fuel : Nat)
     (hne : cs ≠ [])
     (hv : cs.all (fun c => validIdent c.name) = true)
     (hnext : rest.head? ≠ some (.lex (.sym .comma)) ∧
              rest.head? ≠ some (.lex (.kw .primary)) ∧
              rest.head? ≠ some (.lex (.kw .unique)) ∧
              rest.head? ≠ some (.lex (.kw .not)))
-    (hfuel : (emitColumnDefList cs).length + 1 ≤ fuel) :
-    parseColumnDefListAux fuel (emitColumnDefList cs ++ rest) =
-      some (cs.map ColumnDef.sqliteDdlNorm, rest) := by
+    (hfuel : (emitColumnDefListFor d cs).length + 1 ≤ fuel) :
+    parseColumnDefListAux d fuel (emitColumnDefListFor d cs ++ rest) =
+      some (cs.map (ColumnDef.ddlNormFor d), rest) := by
   induction cs generalizing fuel with
   | nil => exact absurd rfl hne
   | cons c tail ih =>
@@ -932,23 +1098,23 @@ private theorem parseColumnDefListAux_emit (cs : List ColumnDef) (rest : List Sq
       simp only [List.all_cons, Bool.and_eq_true] at hv
       cases tail with
       | nil =>
-        simp only [emitColumnDefList, parseColumnDefListAux, List.map_cons, List.map_nil]
-        rw [parseColumnDef_emit c rest hv.1 ⟨hnext.2.1, hnext.2.2.1, hnext.2.2.2⟩]
+        simp only [emitColumnDefListFor, parseColumnDefListAux, List.map_cons, List.map_nil]
+        rw [parseColumnDefFor_emit d c rest hv.1 ⟨hnext.2.1, hnext.2.2.1, hnext.2.2.2⟩]
         cases rest with
         | nil => rfl
         | cons r rs =>
           have hnc : (r == .lex (.sym .comma)) = false := beq_false_of_ne (fun h => hnext.1 (by simp [h]))
           simp [hnc]
       | cons c2 cs2 =>
-        have hlt : (emitColumnDefList (c2 :: cs2)).length + 1 ≤ f := by
-          have hcpos : 1 ≤ (emitColumnDef c).length := by
-            unfold emitColumnDef
-            cases c.sqlType.prim <;> cases c.constraint <;> cases c.sqlType.nullable <;> simp
-          simp only [emitColumnDefList, List.length_append, List.length_cons, List.length_nil] at hfuel
+        have hlt : (emitColumnDefListFor d (c2 :: cs2)).length + 1 ≤ f := by
+          have hcpos : 1 ≤ (emitColumnDefFor d c).length := by
+            unfold emitColumnDefFor
+            cases c.constraint <;> cases c.sqlType.nullable <;> simp
+          simp only [emitColumnDefListFor, List.length_append, List.length_cons, List.length_nil] at hfuel
           omega
-        simp only [emitColumnDefList, List.append_assoc, List.cons_append, List.nil_append,
+        simp only [emitColumnDefListFor, List.append_assoc, List.cons_append, List.nil_append,
           parseColumnDefListAux, List.map_cons]
-        rw [parseColumnDef_emit c (.lex (.sym .comma) :: (emitColumnDefList (c2 :: cs2) ++ rest)) hv.1
+        rw [parseColumnDefFor_emit d c (.lex (.sym .comma) :: (emitColumnDefListFor d (c2 :: cs2) ++ rest)) hv.1
           ⟨by simp, by simp, by simp⟩]
         simp only [beq_self_eq_true, ↓reduceIte, ih f (by simp) hv.2 hlt]
         rfl
@@ -961,51 +1127,69 @@ private theorem emitReturning_head_not_on_comma_where (ps : List RawProj) :
   | nil => simp [emitReturning]
   | cons _ _ => simp [emitReturning]
 
-/-- Syntactic parse-back round-trip theorem: every valid emitted statement parses back to
-itself via the independent SQL token parser (requiring qualified column references in all expressions). -/
-theorem parseStmt_emitStmt (stmt : RawStmt) (hv : validRawStmt stmt = true) :
-    parseStmt (emitStmt stmt) = some stmt.sqliteDdlNorm := by
+/-- Syntactic parse-back round-trip theorem: in every dialect, every valid emitted statement
+parses back to itself via the independent SQL token parser (requiring qualified column references
+in all expressions). -/
+theorem parseStmtFor_emitStmtFor (d : Dialect) (stmt : RawStmt) (hv : validRawStmt stmt = true) :
+    parseStmtFor d (emitStmtFor d stmt) = some (stmt.ddlNormFor d) := by
   cases stmt with
   | select q =>
     simp only [validRawStmt, validRawSelect, Bool.and_eq_true, Bool.not_eq_true'] at hv
-    rcases hv with ⟨⟨⟨⟨⟨⟨hvft, hvfa⟩, hneP⟩, hallP⟩, hallJ⟩, hallW⟩, hallO⟩
+    rcases hv with ⟨⟨⟨⟨⟨⟨⟨⟨hvft, hvfa⟩, hneP⟩, hallP⟩, hallJ⟩, hallW⟩, hallG⟩, hallH⟩, hallO⟩
     have hneP' : q.projections ≠ [] := by
       cases hp : q.projections with
       | nil => rw [hp] at hneP; simp at hneP
       | cons _ _ => simp
-    have htailNotInnerLeft :
-        (emitWhere q.whereCond ++ (emitOrderClause q.orderBy ++ emitLimitClause q.limitOffset)).head? ≠
-          some (.lex (.kw .inner)) ∧
-        (emitWhere q.whereCond ++ (emitOrderClause q.orderBy ++ emitLimitClause q.limitOffset)).head? ≠
-          some (.lex (.kw .left)) := by
-      cases q.whereCond with
-      | some _ => simp [emitWhere]
-      | none =>
-        cases q.orderBy with
-        | cons _ _ => simp [emitWhere, emitOrderClause]
-        | nil =>
-          cases q.limitOffset with
-          | some _ => simp [emitWhere, emitOrderClause, emitLimitClause]
-          | none => simp [emitWhere, emitOrderClause, emitLimitClause]
-    have htailNotWhere :
-        (emitOrderClause q.orderBy ++ emitLimitClause q.limitOffset).head? ≠ some (.lex (.kw .where)) := by
-      cases q.orderBy with
-      | cons _ _ => simp [emitOrderClause]
-      | nil =>
-        cases q.limitOffset with
-        | some _ => simp [emitOrderClause, emitLimitClause]
-        | none => simp [emitOrderClause, emitLimitClause]
-    have hlimNotOrdComma :
-        (emitLimitClause q.limitOffset).head? ≠ some (.lex (.kw .order)) ∧
-        (emitLimitClause q.limitOffset).head? ≠ some (.lex (.sym .comma)) := by
+    have hlimHead : ∀ kw : Kw, kw ≠ .limit →
+        (emitLimitClause q.limitOffset).head? ≠ some (.lex (.kw kw)) := by
+      intro kw hkw
       cases q.limitOffset with
-      | some _ => simp [emitLimitClause]
       | none => simp [emitLimitClause]
-    simp only [emitStmt, emitSelect, parseStmt, RawStmt.sqliteDdlNorm]
+      | some _ => simpa [emitLimitClause] using Ne.symm hkw
+    have hlimComma : (emitLimitClause q.limitOffset).head? ≠ some (.lex (.sym .comma)) := by
+      cases q.limitOffset <;> simp [emitLimitClause]
+    have hordHead : ∀ kw : Kw, kw ≠ .limit → kw ≠ .order →
+        (emitOrderClause q.orderBy ++ emitLimitClause q.limitOffset).head? ≠ some (.lex (.kw kw)) := by
+      intro kw hl ho
+      cases q.orderBy with
+      | nil => exact hlimHead kw hl
+      | cons _ _ => simpa [emitOrderClause] using Ne.symm ho
+    have hordComma : (emitOrderClause q.orderBy ++ emitLimitClause q.limitOffset).head? ≠
+        some (.lex (.sym .comma)) := by
+      cases q.orderBy with
+      | nil => exact hlimComma
+      | cons _ _ => simp [emitOrderClause]
+    have hhavHead : ∀ kw : Kw, kw ≠ .limit → kw ≠ .order → kw ≠ .having →
+        (emitHaving q.havingCond ++ (emitOrderClause q.orderBy ++ emitLimitClause q.limitOffset)).head? ≠
+          some (.lex (.kw kw)) := by
+      intro kw hl ho hh
+      cases q.havingCond with
+      | none => exact hordHead kw hl ho
+      | some _ => simpa [emitHaving] using Ne.symm hh
+    have hhavComma : (emitHaving q.havingCond ++
+        (emitOrderClause q.orderBy ++ emitLimitClause q.limitOffset)).head? ≠ some (.lex (.sym .comma)) := by
+      cases q.havingCond with
+      | none => exact hordComma
+      | some _ => simp [emitHaving]
+    have hgrpHead : ∀ kw : Kw, kw ≠ .limit → kw ≠ .order → kw ≠ .having → kw ≠ .group →
+        (emitGroupBy q.groupBy ++ (emitHaving q.havingCond ++
+          (emitOrderClause q.orderBy ++ emitLimitClause q.limitOffset))).head? ≠ some (.lex (.kw kw)) := by
+      intro kw hl ho hh hg
+      cases q.groupBy with
+      | nil => exact hhavHead kw hl ho hh
+      | cons _ _ => simpa [emitGroupBy] using Ne.symm hg
+    have hwhrHead : ∀ kw : Kw, kw ≠ .limit → kw ≠ .order → kw ≠ .having → kw ≠ .group → kw ≠ .where →
+        (emitWhere q.whereCond ++ (emitGroupBy q.groupBy ++ (emitHaving q.havingCond ++
+          (emitOrderClause q.orderBy ++ emitLimitClause q.limitOffset)))).head? ≠ some (.lex (.kw kw)) := by
+      intro kw hl ho hh hg hw
+      cases q.whereCond with
+      | none => exact hgrpHead kw hl ho hh hg
+      | some _ => simpa [emitWhere] using Ne.symm hw
+    simp only [emitStmtFor, emitSelect, parseStmtFor, RawStmt.ddlNormFor]
     generalize hfuel : (([SqlToken.lex (.kw .select)] ++ emitProjList q.projections ++
       [SqlToken.lex (.kw .from), SqlToken.lex (.ident q.fromTable), SqlToken.lex (.kw .as),
        SqlToken.lex (.ident q.fromAlias)] ++
-      emitJoins q.joins ++ emitWhere q.whereCond ++
+      emitJoins q.joins ++ emitWhere q.whereCond ++ emitGroupBy q.groupBy ++ emitHaving q.havingCond ++
       emitOrderClause q.orderBy ++ emitLimitClause q.limitOffset)).length + 1 = fuel
     have hfP : (emitProjList q.projections).length + 1 ≤ fuel := by
       simp only [← hfuel, List.length_append, List.length_cons, List.length_nil]; omega
@@ -1013,16 +1197,28 @@ theorem parseStmt_emitStmt (stmt : RawStmt) (hv : validRawStmt stmt = true) :
       simp only [← hfuel, List.length_append, List.length_cons, List.length_nil]; omega
     have hfW : (emitWhere q.whereCond).length ≤ fuel := by
       simp only [← hfuel, List.length_append, List.length_cons, List.length_nil]; omega
+    have hfG : (emitGroupBy q.groupBy).length + 1 ≤ fuel := by
+      simp only [← hfuel, List.length_append, List.length_cons, List.length_nil]; omega
+    have hfH : (emitHaving q.havingCond).length ≤ fuel := by
+      simp only [← hfuel, List.length_append, List.length_cons, List.length_nil]; omega
     have hfO : (emitOrderClause q.orderBy).length + 1 ≤ fuel := by
       simp only [← hfuel, List.length_append, List.length_cons, List.length_nil]; omega
     simp only [List.append_assoc, List.cons_append, List.nil_append]
     rw [parseProjListAux_emit q.projections _ fuel hneP' hallP (by simp) hfP]
     simp only [hvft, hvfa, Bool.and_self, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-    rw [parseJoinsAux_emit q.joins _ fuel hallJ htailNotInnerLeft hfJ]
+    rw [parseJoinsAux_emit q.joins _ fuel hallJ
+      ⟨hwhrHead .inner (by decide) (by decide) (by decide) (by decide) (by decide),
+        hwhrHead .left (by decide) (by decide) (by decide) (by decide) (by decide)⟩ hfJ]
     dsimp only
-    rw [parseWhereAux_emit q.whereCond _ fuel hallW htailNotWhere hfW]
+    rw [parseWhereAux_emit q.whereCond _ fuel (opt_validRawExpr_of_scalar hallW)
+      (hgrpHead .where (by decide) (by decide) (by decide) (by decide)) hfW]
     dsimp only
-    rw [parseOrderClauseAux_emit q.orderBy _ fuel hallO hlimNotOrdComma.1 hlimNotOrdComma.2 hfO]
+    rw [parseGroupByAux_emit q.groupBy _ fuel (all_validRawExpr_of_scalar hallG)
+      (hhavHead .group (by decide) (by decide) (by decide)) hhavComma hfG]
+    dsimp only
+    rw [parseHavingAux_emit q.havingCond _ fuel hallH (hordHead .having (by decide) (by decide)) hfH]
+    dsimp only
+    rw [parseOrderClauseAux_emit q.orderBy _ fuel hallO (hlimHead .order (by decide)) hlimComma hfO]
     dsimp only
     rw [parseLimitClauseAux_emit q.limitOffset]
   | insert q =>
@@ -1041,7 +1237,7 @@ theorem parseStmt_emitStmt (stmt : RawStmt) (hv : validRawStmt stmt = true) :
         | nil => exact absurd hc hneC'
         | cons _ _ => rw [hc] at hlen; simp at hlen
       | cons _ _ => simp
-    simp only [emitStmt, emitInsert, parseStmt, RawStmt.sqliteDdlNorm]
+    simp only [emitStmtFor, emitInsert, parseStmtFor, RawStmt.ddlNormFor]
     generalize hfuel : ([SqlToken.lex (.kw .insert), SqlToken.lex (.kw .into), SqlToken.lex (.ident q.tableName),
       SqlToken.lex (.sym .lparen)] ++ emitIdentList q.columns ++
       [SqlToken.lex (.sym .rparen), SqlToken.lex (.kw .values), SqlToken.lex (.sym .lparen)] ++
@@ -1059,12 +1255,12 @@ theorem parseStmt_emitStmt (stmt : RawStmt) (hv : validRawStmt stmt = true) :
       Bool.false_eq_true, ↓reduceIte]
     rw [parseIdentListAux_emit q.columns _ fuel hneC' hallC (by simp) hfC]
     dsimp only
-    rw [parseExprListAux_emit q.values _ fuel hneV' hallV (by simp) hfV]
+    rw [parseExprListAux_emit q.values _ fuel hneV' (all_validRawExpr_of_scalar hallV) (by simp) hfV]
     dsimp only
     have hretH := emitReturning_head_not_on_comma_where q.returning
     rw [parseConflictAux_emit q.conflict (emitReturning q.returning) fuel hallConf hretH.1 hretH.2.1 hfConf]
     dsimp only
-    rw [parseReturningAux_emit q.returning fuel hallRet hfRet]
+    rw [parseReturningAux_emit q.returning fuel (all_validRawProj_of_returning hallRet) hfRet]
   | update q =>
     simp only [validRawStmt, validRawUpdate, Bool.and_eq_true, Bool.not_eq_true'] at hv
     rcases hv with ⟨⟨⟨⟨hvt, hneS⟩, hallS⟩, hallW⟩, hallRet⟩
@@ -1072,7 +1268,7 @@ theorem parseStmt_emitStmt (stmt : RawStmt) (hv : validRawStmt stmt = true) :
       cases hs : q.sets with
       | nil => rw [hs] at hneS; simp at hneS
       | cons _ _ => simp
-    simp only [emitStmt, emitUpdate, parseStmt, RawStmt.sqliteDdlNorm]
+    simp only [emitStmtFor, emitUpdate, parseStmtFor, RawStmt.ddlNormFor]
     generalize hfuel : ([SqlToken.lex (.kw .update), SqlToken.lex (.ident q.tableName), SqlToken.lex (.kw .set)] ++
       emitAssignList q.sets ++ emitWhere q.whereCond ++ emitReturning q.returning).length + 1 = fuel
     have hfS : (emitAssignList q.sets).length + 1 ≤ fuel := by
@@ -1089,13 +1285,13 @@ theorem parseStmt_emitStmt (stmt : RawStmt) (hv : validRawStmt stmt = true) :
       Bool.false_eq_true, ↓reduceIte]
     rw [parseAssignListAux_emit q.sets (emitWhere q.whereCond ++ emitReturning q.returning) fuel hneS' hallS hwrNotComma hfS]
     dsimp only
-    rw [parseWhereAux_emit q.whereCond (emitReturning q.returning) fuel hallW (emitReturning_head_not_on_comma_where q.returning).2.2 hfW]
+    rw [parseWhereAux_emit q.whereCond (emitReturning q.returning) fuel (opt_validRawExpr_of_scalar hallW) (emitReturning_head_not_on_comma_where q.returning).2.2 hfW]
     dsimp only
-    rw [parseReturningAux_emit q.returning fuel hallRet hfRet]
+    rw [parseReturningAux_emit q.returning fuel (all_validRawProj_of_returning hallRet) hfRet]
   | delete q =>
     simp only [validRawStmt, validRawDelete, Bool.and_eq_true] at hv
     rcases hv with ⟨⟨hvt, hallW⟩, hallRet⟩
-    simp only [emitStmt, emitDelete, parseStmt, RawStmt.sqliteDdlNorm]
+    simp only [emitStmtFor, emitDelete, parseStmtFor, RawStmt.ddlNormFor]
     generalize hfuel : ([SqlToken.lex (.kw .delete), SqlToken.lex (.kw .from), SqlToken.lex (.ident q.tableName)] ++
       emitWhere q.whereCond ++ emitReturning q.returning).length + 1 = fuel
     have hfW : (emitWhere q.whereCond).length ≤ fuel := by
@@ -1103,9 +1299,9 @@ theorem parseStmt_emitStmt (stmt : RawStmt) (hv : validRawStmt stmt = true) :
     have hfRet : (emitReturning q.returning).length + 1 ≤ fuel := by
       simp only [← hfuel, List.length_append, List.length_cons, List.length_nil]; omega
     simp only [List.cons_append, List.nil_append, hvt, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-    rw [parseWhereAux_emit q.whereCond (emitReturning q.returning) fuel hallW (emitReturning_head_not_on_comma_where q.returning).2.2 hfW]
+    rw [parseWhereAux_emit q.whereCond (emitReturning q.returning) fuel (opt_validRawExpr_of_scalar hallW) (emitReturning_head_not_on_comma_where q.returning).2.2 hfW]
     dsimp only
-    rw [parseReturningAux_emit q.returning fuel hallRet hfRet]
+    rw [parseReturningAux_emit q.returning fuel (all_validRawProj_of_returning hallRet) hfRet]
   | createTable q =>
     simp only [validRawStmt, validRawCreateTable, validSchema, Bool.and_eq_true, Bool.not_eq_true'] at hv
     rcases hv with ⟨hvt, ⟨⟨hneC, hallC⟩, _⟩⟩
@@ -1113,19 +1309,26 @@ theorem parseStmt_emitStmt (stmt : RawStmt) (hv : validRawStmt stmt = true) :
       cases hc : q.columns with
       | nil => rw [hc] at hneC; simp at hneC
       | cons _ _ => simp
-    simp only [emitStmt, emitCreateTable, parseStmt, RawStmt.sqliteDdlNorm]
+    simp only [emitStmtFor, emitCreateTableFor, parseStmtFor, RawStmt.ddlNormFor]
     cases hine : q.ifNotExists with
     | false =>
-      simp only [Bool.false_eq_true, ↓reduceIte, List.cons_append, List.nil_append,
+      simp only [Bool.false_eq_true, ↓reduceIte, List.append_assoc, List.cons_append, List.nil_append,
         hvt, Bool.not_true]
-      rw [parseColumnDefListAux_emit q.columns [.lex (.sym .rparen), .lex (.kw .strict)] _ hneC' hallC
+      rw [parseColumnDefListAux_emit d q.columns (.lex (.sym .rparen) :: d.tableSuffix) _ hneC' hallC
         ⟨by simp, by simp, by simp, by simp⟩
-        (by simp only [List.length_append, List.length_cons, List.length_nil]; omega)]
+        (by simp only [List.length_append, List.length_cons]; omega)]
+      simp only [↓reduceIte]
     | true =>
-      simp only [↓reduceIte, List.cons_append, List.nil_append,
+      simp only [↓reduceIte, List.append_assoc, List.cons_append, List.nil_append,
         hvt, Bool.not_true, Bool.false_eq_true]
-      rw [parseColumnDefListAux_emit q.columns [.lex (.sym .rparen), .lex (.kw .strict)] _ hneC' hallC
+      rw [parseColumnDefListAux_emit d q.columns (.lex (.sym .rparen) :: d.tableSuffix) _ hneC' hallC
         ⟨by simp, by simp, by simp, by simp⟩
-        (by simp only [List.length_append, List.length_cons, List.length_nil]; omega)]
+        (by simp only [List.length_append, List.length_cons]; omega)]
+      simp only [↓reduceIte]
+
+/-- SQLite specialization of `parseStmtFor_emitStmtFor`. -/
+theorem parseStmt_emitStmt (stmt : RawStmt) (hv : validRawStmt stmt = true) :
+    parseStmt (emitStmt stmt) = some stmt.sqliteDdlNorm :=
+  parseStmtFor_emitStmtFor .sqlite stmt hv
 
 end Leanquill

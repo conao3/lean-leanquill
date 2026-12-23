@@ -17,6 +17,9 @@ def genValidIdent : Gen String :=
 def genMaybeBadIdent : Gen String :=
   Gen.elements maybeBadIdents (by decide)
 
+instance : Arbitrary Dialect where
+  arbitrary := Gen.elements [.sqlite, .postgres] (by decide)
+
 instance : Arbitrary SqlPrim where
   arbitrary := Gen.elements [.int, .text, .bool] (by decide)
 
@@ -75,7 +78,8 @@ instance : Arbitrary Kw where
      .asc, .desc, .limit, .offset, .insert, .into, .values, .conflict, .do,
      .nothing, .update, .set, .returning, .delete, .create, .table, .if, .not,
      .exists, .strict, .primary, .key, .unique, .null, .integer, .text, .is,
-     .and, .or, .in, .like, .coalesce, .true, .false]
+     .and, .or, .in, .like, .coalesce, .true, .false, .group, .having, .count,
+     .sum, .min, .max, .alter, .add, .column, .drop, .bigint, .boolean]
     (by decide)
 
 instance : Arbitrary Sym where
@@ -106,6 +110,10 @@ instance : Arbitrary BinOp where
     [.eq, .ne, .lt, .le, .gt, .ge, .and, .or, .add, .sub, .mul, .like]
     (by decide)
 
+instance : Arbitrary AggOp where
+  arbitrary := Gen.elements [.count, .sum, .min, .max] (by decide)
+
+/-- Aggregate-free expressions, valid in every clause. -/
 def genRawExpr : Nat → Gen RawExpr
   | 0 => Gen.oneOf #[
       (fun a c => RawExpr.col a c) <$> genValidIdent <*> genValidIdent,
@@ -122,8 +130,23 @@ def genRawExpr : Nat → Gen RawExpr
       (fun l r => RawExpr.coalesce l r) <$> genRawExpr n <*> genRawExpr n,
       (fun e hd tl => RawExpr.inList e hd tl) <$> genRawExpr n <*> Arbitrary.arbitrary <*> Gen.listOf Arbitrary.arbitrary] (by simp)
 
+/-- Expressions valid in `SELECT` projections, `HAVING`, and `ORDER BY`. -/
+def genAggRawExpr : Nat → Gen RawExpr
+  | 0 => Gen.oneOf #[
+      genRawExpr 0,
+      pure .countAll,
+      (fun op e => RawExpr.agg op e) <$> Arbitrary.arbitrary <*> genRawExpr 1]
+  | n + 1 => Gen.oneOf #[
+      genRawExpr (n + 1),
+      pure .countAll,
+      (fun op e => RawExpr.agg op e) <$> Arbitrary.arbitrary <*> genRawExpr n,
+      (fun op l r => RawExpr.bin op l r) <$> Arbitrary.arbitrary <*> genAggRawExpr n <*> genAggRawExpr n,
+      RawExpr.not <$> genAggRawExpr n,
+      RawExpr.isNull <$> genAggRawExpr n,
+      (fun l r => RawExpr.coalesce l r) <$> genAggRawExpr n <*> genAggRawExpr n] (by simp)
+
 instance : Arbitrary RawExpr where
-  arbitrary := genRawExpr 2
+  arbitrary := genAggRawExpr 2
 
 instance : Arbitrary JoinKind where
   arbitrary := Gen.elements [.inner, .left] (by decide)
@@ -147,7 +170,7 @@ instance : Arbitrary RawProj where
 
 instance : Arbitrary RawOrder where
   arbitrary := do
-    let e ← genRawExpr 1
+    let e ← genAggRawExpr 1
     let d ← Arbitrary.arbitrary
     pure ⟨e, d⟩
 
@@ -180,16 +203,24 @@ instance : Arbitrary RawConflict where
     RawConflict.doNothing <$> Gen.listOf genValidIdent,
     (fun cs ss => RawConflict.doUpdate cs ss) <$> genNonEmptyList genValidIdent 1 <*> genNonEmptyList Arbitrary.arbitrary 1]
 
+/-- `SELECT` projection, which may contain aggregates unlike a `RETURNING` item. -/
+def genSelectProj : Gen RawProj := do
+  let e ← genAggRawExpr 1
+  let a ← genValidIdent
+  pure ⟨e, a⟩
+
 instance : Arbitrary RawSelect where
   arbitrary := do
     let ft ← genValidIdent
     let fa ← genValidIdent
     let js ← Gen.oneOf #[pure [], (fun j => [j]) <$> Arbitrary.arbitrary]
     let wc ← Gen.oneOf #[pure none, some <$> genRawExpr 1]
-    let ps ← genNonEmptyList Arbitrary.arbitrary 1
+    let gs ← Gen.oneOf #[pure [], genNonEmptyList (genRawExpr 1) 1]
+    let hc ← Gen.oneOf #[pure none, some <$> genAggRawExpr 1]
+    let ps ← genNonEmptyList genSelectProj 1
     let os ← Gen.oneOf #[pure [], (fun o => [o]) <$> Arbitrary.arbitrary]
     let lo ← Arbitrary.arbitrary
-    pure ⟨ft, fa, js, wc, ps, os, lo⟩
+    pure ⟨ft, fa, js, wc, gs, hc, ps, os, lo⟩
 
 instance : Arbitrary RawInsert where
   arbitrary := do
@@ -228,7 +259,8 @@ instance : Arbitrary RawCreateTable where
     let ine ← Arbitrary.arbitrary
     let c1 : ColumnDef := ⟨"id", .int, .primaryKey⟩
     let c2 : ColumnDef := ⟨"name", .text, .none⟩
-    let cols ← Gen.oneOf #[pure [c1], pure [c1, c2]] (by simp)
+    let c3 : ColumnDef := ⟨"active", .nullableBool, .unique⟩
+    let cols ← Gen.oneOf #[pure [c1], pure [c1, c2], pure [c1, c2, c3]] (by simp)
     pure ⟨t, ine, cols⟩
 
 instance : Arbitrary RawStmt where

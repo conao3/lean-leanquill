@@ -5,6 +5,30 @@ namespace Leanquill
 /-- SQLite maximum bound parameter count (`SQLITE_MAX_VARIABLE_NUMBER` default = 32766). -/
 def maxSqliteParams : Nat := 32766
 
+/-- PostgreSQL maximum bound parameter count (16-bit parameter count in the wire protocol). -/
+def maxPostgresParams : Nat := 65535
+
+/-- Target SQL dialect. DML and `SELECT` tokens are shared; dialects differ in parameter
+placeholders, `CREATE TABLE` column types, the `STRICT` suffix, and the parameter limit. -/
+inductive Dialect where
+  | sqlite
+  | postgres
+  deriving DecidableEq, Repr, Inhabited
+
+namespace Dialect
+
+/-- Character introducing a numbered parameter placeholder (`?1` or `$1`). -/
+def placeholder : Dialect → Char
+  | .sqlite => '?'
+  | .postgres => '$'
+
+/-- Maximum number of bound parameters accepted in one statement. -/
+def maxParams : Dialect → Nat
+  | .sqlite => maxSqliteParams
+  | .postgres => maxPostgresParams
+
+end Dialect
+
 /-- SQL keywords emitted by the compiler. All are distinct uppercase ASCII words. -/
 inductive Kw where
   | select
@@ -51,6 +75,18 @@ inductive Kw where
   | coalesce
   | true
   | false
+  | group
+  | having
+  | count
+  | sum
+  | min
+  | max
+  | alter
+  | add
+  | column
+  | drop
+  | bigint
+  | boolean
   deriving DecidableEq, Repr, Inhabited
 
 def Kw.render : Kw → String
@@ -98,6 +134,18 @@ def Kw.render : Kw → String
   | .coalesce => "COALESCE"
   | .true => "TRUE"
   | .false => "FALSE"
+  | .group => "GROUP"
+  | .having => "HAVING"
+  | .count => "COUNT"
+  | .sum => "SUM"
+  | .min => "MIN"
+  | .max => "MAX"
+  | .alter => "ALTER"
+  | .add => "ADD"
+  | .column => "COLUMN"
+  | .drop => "DROP"
+  | .bigint => "BIGINT"
+  | .boolean => "BOOLEAN"
 
 def Kw.parse? (s : String) : Option Kw :=
   match s.toList with
@@ -106,19 +154,29 @@ def Kw.parse? (s : String) : Option Kw :=
     | ['S'] => some .as
     | ['S', 'C'] => some .asc
     | ['N', 'D'] => some .and
+    | ['L', 'T', 'E', 'R'] => some .alter
+    | ['D', 'D'] => some .add
     | _ => none
-  | 'B' :: ['Y'] => some .by
+  | 'B' :: rest =>
+    match rest with
+    | ['Y'] => some .by
+    | ['I', 'G', 'I', 'N', 'T'] => some .bigint
+    | ['O', 'O', 'L', 'E', 'A', 'N'] => some .boolean
+    | _ => none
   | 'C' :: rest =>
     match rest with
     | ['O', 'N', 'F', 'L', 'I', 'C', 'T'] => some .conflict
     | ['R', 'E', 'A', 'T', 'E'] => some .create
     | ['O', 'A', 'L', 'E', 'S', 'C', 'E'] => some .coalesce
+    | ['O', 'U', 'N', 'T'] => some .count
+    | ['O', 'L', 'U', 'M', 'N'] => some .column
     | _ => none
   | 'D' :: rest =>
     match rest with
     | ['E', 'S', 'C'] => some .desc
     | ['O'] => some .do
     | ['E', 'L', 'E', 'T', 'E'] => some .delete
+    | ['R', 'O', 'P'] => some .drop
     | _ => none
   | 'E' :: ['X', 'I', 'S', 'T', 'S'] => some .exists
   | 'F' :: rest =>
@@ -126,6 +184,8 @@ def Kw.parse? (s : String) : Option Kw :=
     | ['R', 'O', 'M'] => some .from
     | ['A', 'L', 'S', 'E'] => some .false
     | _ => none
+  | 'G' :: ['R', 'O', 'U', 'P'] => some .group
+  | 'H' :: ['A', 'V', 'I', 'N', 'G'] => some .having
   | 'I' :: rest =>
     match rest with
     | ['N', 'N', 'E', 'R'] => some .inner
@@ -143,6 +203,11 @@ def Kw.parse? (s : String) : Option Kw :=
     | ['E', 'F', 'T'] => some .left
     | ['I', 'M', 'I', 'T'] => some .limit
     | ['I', 'K', 'E'] => some .like
+    | _ => none
+  | 'M' :: rest =>
+    match rest with
+    | ['I', 'N'] => some .min
+    | ['A', 'X'] => some .max
     | _ => none
   | 'N' :: rest =>
     match rest with
@@ -164,6 +229,7 @@ def Kw.parse? (s : String) : Option Kw :=
     | ['E', 'L', 'E', 'C', 'T'] => some .select
     | ['E', 'T'] => some .set
     | ['T', 'R', 'I', 'C', 'T'] => some .strict
+    | ['U', 'M'] => some .sum
     | _ => none
   | 'T' :: rest =>
     match rest with
@@ -228,7 +294,7 @@ inductive SqlToken where
   | param (p : TypedParam)
   deriving DecidableEq, Repr, Inhabited
 
-/-- Slot-assigned fragment stream: every parameter becomes a 1-based `?n` slot. -/
+/-- Slot-assigned fragment stream: every parameter becomes a 1-based numbered slot. -/
 inductive SqlPiece where
   | lex (l : SqlLex)
   | slot (index : Nat)
@@ -479,22 +545,37 @@ def SqlLex.render : SqlLex → String
   | .qcol a c => quoteIdent a ++ "." ++ quoteIdent c
   | .nat n => natToString n
 
-def SqlPiece.render : SqlPiece → String
+/-- Render one piece, numbering parameter slots as `?n` (SQLite) or `$n` (PostgreSQL). -/
+def SqlPiece.renderWith (d : Dialect) : SqlPiece → String
   | .lex l => l.render
-  | .slot idx => "?" ++ natToString idx
+  | .slot idx => String.ofList (d.placeholder :: natToChars idx)
 
+def SqlPiece.render : SqlPiece → String :=
+  SqlPiece.renderWith .sqlite
+
+/-- Whether a separating space goes between two pieces. Aggregate function names attach
+directly to their opening parenthesis (`COUNT(*)`). -/
 def needsSpace (p q : SqlPiece) : Bool :=
   match p, q with
+  | .lex (.kw .count), .lex (.sym .lparen) => false
+  | .lex (.kw .sum), .lex (.sym .lparen) => false
+  | .lex (.kw .min), .lex (.sym .lparen) => false
+  | .lex (.kw .max), .lex (.sym .lparen) => false
   | .lex (.sym .lparen), _ => false
   | _, .lex (.sym .rparen) => false
   | _, .lex (.sym .comma) => false
   | _, _ => true
 
-def renderPieces : List SqlPiece → String
+/-- Render a piece list to SQL text for the given dialect. -/
+def renderPiecesWith (d : Dialect) : List SqlPiece → String
   | [] => ""
-  | [p] => p.render
+  | [p] => p.renderWith d
   | p :: q :: rest =>
-    p.render ++ (if needsSpace p q then " " else "") ++ renderPieces (q :: rest)
+    p.renderWith d ++ (if needsSpace p q then " " else "") ++ renderPiecesWith d (q :: rest)
+
+/-- Render a piece list to SQLite SQL text. -/
+def renderPieces : List SqlPiece → String :=
+  renderPiecesWith .sqlite
 
 def validPiece : SqlPiece → Bool
   | .lex (.ident name) => validIdent name
@@ -505,8 +586,17 @@ def validPiece : SqlPiece → Bool
 def validPieces (ps : List SqlPiece) : Bool :=
   ps.all validPiece
 
-/-- Lex a single `SqlPiece` from the front of a character list. -/
-def lexOne : List Char → Option (SqlPiece × List Char)
+/-- Lex the decimal index following a parameter placeholder character. -/
+def lexSlotIndex (rest : List Char) : Option (SqlPiece × List Char) :=
+  let (ds, rem) := takeWhileSplit isAsciiDigit rest
+  if ds.isEmpty then none
+  else
+    let n := evalDigits 0 ds
+    if n ≥ 1 then some (.slot n, rem) else none
+
+/-- Lex a single `SqlPiece` from the front of a character list.
+Each dialect accepts only its own parameter placeholder character. -/
+def lexOneWith (d : Dialect) : List Char → Option (SqlPiece × List Char)
   | [] => none
   | '(' :: rest => some (.lex (.sym .lparen), rest)
   | ')' :: rest => some (.lex (.sym .rparen), rest)
@@ -535,12 +625,8 @@ def lexOne : List Char → Option (SqlPiece × List Char)
     | some (cs1, rem) =>
       let a := String.ofList cs1
       if validIdent a then some (.lex (.ident a), rem) else none
-  | '?' :: rest =>
-    let (ds, rem) := takeWhileSplit isAsciiDigit rest
-    if ds.isEmpty then none
-    else
-      let n := evalDigits 0 ds
-      if n ≥ 1 then some (.slot n, rem) else none
+  | '?' :: rest => if d = .sqlite then lexSlotIndex rest else none
+  | '$' :: rest => if d = .postgres then lexSlotIndex rest else none
   | c :: rest =>
     if isAsciiDigit c then
       let (ds, rem) := takeWhileSplit isAsciiDigit (c :: rest)
@@ -553,11 +639,15 @@ def lexOne : List Char → Option (SqlPiece × List Char)
     else
       none
 
+/-- SQLite specialization of `lexOneWith`. -/
+def lexOne : List Char → Option (SqlPiece × List Char) :=
+  lexOneWith .sqlite
+
 def skipSpaces : List Char → List Char
   | ' ' :: rest => skipSpaces rest
   | cs => cs
 
-def lexCharsAux : Nat → List Char → Option (List SqlPiece)
+def lexCharsAux (d : Dialect) : Nat → List Char → Option (List SqlPiece)
   | 0, cs =>
     match skipSpaces cs with
     | [] => some []
@@ -566,17 +656,21 @@ def lexCharsAux : Nat → List Char → Option (List SqlPiece)
     match skipSpaces cs with
     | [] => some []
     | cs' =>
-      match lexOne cs' with
+      match lexOneWith d cs' with
       | none => none
       | some (p, rem) =>
-        match lexCharsAux fuel rem with
+        match lexCharsAux d fuel rem with
         | none => none
         | some ps => some (p :: ps)
 
-/-- Independent SQL lexer recovering `List SqlPiece` from rendered SQL text. -/
-def lexPieces (sql : String) : Option (List SqlPiece) :=
+/-- Independent SQL lexer recovering `List SqlPiece` from SQL text rendered for dialect `d`. -/
+def lexPiecesWith (d : Dialect) (sql : String) : Option (List SqlPiece) :=
   let cs := sql.toList
-  lexCharsAux cs.length cs
+  lexCharsAux d cs.length cs
+
+/-- Independent SQL lexer recovering `List SqlPiece` from rendered SQLite SQL text. -/
+def lexPieces : String → Option (List SqlPiece) :=
+  lexPiecesWith .sqlite
 
 /-! ## Slot assignment (1..N contiguous numbering) -/
 
@@ -587,7 +681,7 @@ def assignSlotsStep (state : Nat × List SqlPiece × List TypedParam) (tok : Sql
   | .lex l => (nextIdx, .lex l :: revPieces, revParams)
   | .param p => (nextIdx + 1, .slot nextIdx :: revPieces, p :: revParams)
 
-/-- Assign 1-based contiguous `?1, ?2, ...` slots to every parameter token. -/
+/-- Assign 1-based contiguous slots (`?1, ?2, ...` or `$1, $2, ...`) to every parameter token. -/
 def assignSlots (toks : List SqlToken) : List SqlPiece × List TypedParam :=
   let (_, revPieces, revParams) := toks.foldl assignSlotsStep (1, [], [])
   (revPieces.reverse, revParams.reverse)

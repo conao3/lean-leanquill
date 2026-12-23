@@ -5,5 +5,5 @@ open Leanquill LeanquillAudit
 set_option assay.failOnHole true
 
 #assay emitExpr using emitExpr_params parseExprAux_emit
-#assay emitStmt using emitStmt_params parseStmt_emitStmt
-#assay compileRawWithLimit using compileRawWithLimit_isOk_iff
+#assay emitStmtFor using emitStmtFor_params parseStmtFor_emitStmtFor
+#assay compileRawWithLimitFor using compileRawWithLimitFor_isOk_iff compileRawWithLimitFor_params_map

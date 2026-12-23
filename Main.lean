@@ -28,8 +28,7 @@ private structure Item where
   quantity : Int64
   deriving DecidableEq, Repr
 
-private instance : FromRow Item (Schema.stripConstraints itemsSchema) where
-  fromRow := fun (id, sku, name, quantity, ()) => .ok { id, sku, name, quantity }
+quill_row Item for (Schema.stripConstraints itemsSchema) := id sku name quantity
 
 private structure ItemWithNote where
   id : Int64
@@ -43,8 +42,20 @@ private abbrev itemNoteSchema : Schema :=
   , .nullText "body"
   ]
 
-private instance : FromRow ItemWithNote itemNoteSchema where
-  fromRow := fun (id, name, body, ()) => .ok { id, name, body }
+quill_row ItemWithNote for itemNoteSchema := id name body
+
+private structure StockTotal where
+  name : String
+  count : Int64
+  total : Option Int64
+  deriving DecidableEq, Repr
+
+quill_row StockTotal for [.text "name", .int "n", .nullInt "total"] := name count total
+
+private abbrev itemsSchemaV2 : Schema :=
+  itemsSchema ++ [.nullText "origin"]
+
+private def itemsV2 : Table "items" itemsSchemaV2 := {}
 
 private def showCompiled (label : String) (res : Except CompileError CompiledSql) : IO Unit := do
   match res with
@@ -132,3 +143,27 @@ def main : IO Unit := do
   let stats ← db.cacheStats
   IO.println s!"-- 6. Prepared statement cache"
   IO.println s!"entries: {stats.entries}, hits: {stats.hits}"
+
+  let stockByName :=
+    fromTable items
+      |>.groupBy (fun r => r.col "items" "name")
+      |>.having (fun r => (AggExpr.sum (r.col "items" "quantity")).gev (10 : Int64))
+      |>.selectAgg (fun r =>
+        .cons "name" (.expr (r.col "items" "name"))
+          (.cons "n" .countAll
+            (.single "total" (.sum (r.col "items" "quantity")))))
+  showCompiled "7. GROUP BY with HAVING (SUM typed Option Int64)" stockByName.compile
+  let stockRows : List StockTotal ← db.queryAs stockByName
+  IO.println s!"rows:   {repr stockRows}"
+
+  IO.println "-- 8. Schema migration (ADD COLUMN, then an idempotent re-run)"
+  for op in ← db.planTableMigration itemsV2 do
+    match compileMigrationOp op with
+    | .ok stmts => stmts.forM fun stmt => IO.println s!"sql:    {stmt.sql}"
+    | .error e => throw (.userError s!"Migration compilation failed: {repr e}")
+  let applied ← db.migrateTable itemsV2
+  let rerun ← db.migrateTable itemsV2
+  IO.println s!"applied: {applied.length}, re-run: {rerun.length}"
+
+  showCompiled "9. PostgreSQL dialect (compile only)" (ddlItems.compileFor .postgres)
+  showCompiled "10. PostgreSQL placeholders" (stockByName.compileFor .postgres)

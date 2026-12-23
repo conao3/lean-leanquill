@@ -281,6 +281,109 @@ def verifyTableSchema {name : String} {s : Schema} (sess : Session) (_t : Table 
       stmt.reset
     catch _ => pure ()
 
+private def pragmaRows (sess : Session) (sql : String) (read : SQLite.Stmt → IO α) :
+    IO (List α) := do
+  let st ← sess.ref.get
+  let stmt ← st.db.prepare sql
+  try
+    let mut rows : Array α := #[]
+    while ← stmt.step do
+      rows := rows.push (← read stmt)
+    return rows.toList
+  finally
+    try
+      stmt.reset
+    catch _ => pure ()
+
+/-- Names of columns covered by a single-column `UNIQUE` table constraint. -/
+private def uniqueColumns (sess : Session) (tableName : String) : IO (List String) := do
+  let indexes ← pragmaRows sess ("PRAGMA index_list(" ++ quoteIdent tableName ++ ")") fun stmt => do
+    return (← stmt.columnText 1, ← stmt.columnText 3)
+  let mut found : Array String := #[]
+  for (indexName, origin) in indexes do
+    if origin == "u" then
+      let cols ← pragmaRows sess ("PRAGMA index_info(" ++ quoteIdent indexName ++ ")") (·.columnText 2)
+      match cols with
+      | [col] => found := found.push col
+      | _ =>
+        throw (.userError s!"Table '{tableName}' has a multi-column UNIQUE constraint, which Schema cannot represent")
+  return found.toList
+
+/-- Read the live columns of a table via `PRAGMA table_info` and `PRAGMA index_list`.
+Returns `none` if the table does not exist, and throws if a column type or constraint cannot be
+represented as a `Schema`. SQLite stores `Bool` as `INTEGER`, so such columns are read back as `Int64`
+columns (see `Schema.sqliteLiveNorm`). -/
+def inspectTableSchema (sess : Session) (tableName : String) : IO (Option Schema) := do
+  if !validIdent tableName then
+    throw (.userError "Invalid table name: empty or contains a NUL byte")
+  let cols ← pragmaRows sess ("PRAGMA table_info(" ++ quoteIdent tableName ++ ")") fun stmt => do
+    let colName ← stmt.columnText 1
+    let colType ← stmt.columnText 2
+    let notNull ← stmt.columnInt64 3
+    let pk ← stmt.columnInt64 5
+    return (colName, colType, notNull != 0, pk != 0)
+  if cols.isEmpty then
+    return none
+  if (cols.filter (·.2.2.2)).length > 1 then
+    throw (.userError s!"Table '{tableName}' has a composite PRIMARY KEY, which Schema cannot represent")
+  let uniques ← uniqueColumns sess tableName
+  let schema ← cols.mapM fun (colName, colType, notNull, pk) => do
+    let prim ← match colType.toUpper with
+      | "INTEGER" => pure SqlPrim.int
+      | "TEXT" => pure SqlPrim.text
+      | other =>
+        throw (.userError s!"Table '{tableName}.{colName}' has unsupported column type {other}")
+    let constraint : ColumnConstraint :=
+      if pk then .primaryKey else if uniques.contains colName then .unique else .none
+    return ({ name := colName, sqlType := ⟨prim, !notNull⟩, constraint } : ColumnDef)
+  return some schema
+
+/-- Plan the migration from the live table to the declared `Table` schema. Both sides are
+normalized with `Schema.sqliteLiveNorm`, so an up-to-date table yields an empty plan. The returned
+operations carry the column definitions as declared in `s`. -/
+def planTableMigration {name : String} {s : Schema} (sess : Session) (_t : Table name s) :
+    IO (List MigrationOp) := do
+  let live ← sess.inspectTableSchema name
+  let plan := Leanquill.planTableMigration name (live.map Schema.sqliteLiveNorm) (some s.sqliteLiveNorm)
+  return plan.map fun
+    | .createTable n _ => .createTable n s
+    | .recreateTable n _ => .recreateTable n s
+    | .addColumn n col => .addColumn n ((s.find? (·.name == col.name)).getD col)
+    | op => op
+
+/-- Migrate the live table to the declared `Table` schema and return the executed operations.
+
+A plan that discards data (`isDestructiveMigration`) is rejected before any statement runs unless
+`allowDestructive := true`. All statements run inside a savepoint, so a failure restores the
+previous schema and rows. This also works inside `Database.transaction`. -/
+def migrateTable {name : String} {s : Schema} (sess : Session) (t : Table name s)
+    (allowDestructive : Bool := false) : IO (List MigrationOp) := do
+  let exec (sql : String) : IO Unit := do
+    let st ← sess.ref.get
+    st.db.exec sql
+  exec "SAVEPOINT leanquill_migrate"
+  try
+    let ops ← sess.planTableMigration t
+    if isDestructiveMigration ops && !allowDestructive then
+      let hazards := ops.flatMap classifyMigrationOp
+      throw (.userError s!"Refusing destructive migration of table '{name}' without allowDestructive := true: {repr hazards}")
+    for op in ops do
+      match compileMigrationOp op with
+      | .ok stmts => stmts.forM fun stmt => exec stmt.sql
+      | .error err => throw (.userError s!"Migration compilation failed: {repr err}")
+    if !ops.isEmpty then
+      let remaining ← sess.planTableMigration t
+      if !remaining.isEmpty then
+        throw (.userError s!"Table '{name}' does not match its declared schema after migration: {repr remaining}")
+    exec "RELEASE leanquill_migrate"
+    return ops
+  catch err =>
+    try
+      exec "ROLLBACK TO leanquill_migrate"
+      exec "RELEASE leanquill_migrate"
+    catch _ => pure ()
+    throw err
+
 end Session
 
 namespace Database
@@ -348,6 +451,18 @@ def queryRaw (db : Database) (raw : RawSql) (out : Schema) : IO (List (Row out))
 def verifyTableSchema {name : String} {s : Schema} (db : Database) (t : Table name s) :
     IO (Except String Unit) :=
   db.withSession (·.verifyTableSchema t)
+
+def inspectTableSchema (db : Database) (tableName : String) : IO (Option Schema) :=
+  db.withSession (·.inspectTableSchema tableName)
+
+def planTableMigration {name : String} {s : Schema} (db : Database) (t : Table name s) :
+    IO (List MigrationOp) :=
+  db.withSession (·.planTableMigration t)
+
+/-- Migrate a table in its own immediate transaction (see `Session.migrateTable`). -/
+def migrateTable {name : String} {s : Schema} (db : Database) (t : Table name s)
+    (allowDestructive : Bool := false) : IO (List MigrationOp) :=
+  db.transaction (·.migrateTable t allowDestructive) .immediate
 
 end Database
 

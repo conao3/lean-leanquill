@@ -1,6 +1,6 @@
 namespace Leanquill
 
-/-- Primitive SQLite STRICT column types supported in v0.1. -/
+/-- Primitive SQLite STRICT column types supported by the builder. -/
 inductive SqlPrim where
   | int
   | text
