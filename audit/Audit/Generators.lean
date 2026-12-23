@@ -45,12 +45,23 @@ instance : Arbitrary TypedParam where
 instance : Arbitrary ColumnConstraint where
   arbitrary := Gen.elements [.none, .primaryKey, .unique] (by decide)
 
+instance : Arbitrary FkAction where
+  arbitrary := Gen.elements [.cascade, .setNull, .restrict] (by decide)
+
+instance : Arbitrary ForeignKey where
+  arbitrary := do
+    let t ← genValidIdent
+    let c ← genValidIdent
+    let a ← (Arbitrary.arbitrary : Gen (Option FkAction))
+    pure ⟨t, c, a⟩
+
 instance : Arbitrary ColumnDef where
   arbitrary := do
     let nm ← genValidIdent
     let t ← (Arbitrary.arbitrary : Gen SqlType)
     let c ← (Arbitrary.arbitrary : Gen ColumnConstraint)
-    pure ⟨nm, t, c⟩
+    let fk ← (Arbitrary.arbitrary : Gen (Option ForeignKey))
+    pure ⟨nm, t, c, fk⟩
 
 def genPrim : (p : SqlPrim) → Gen (PrimType p)
   | .int => (fun n : Int => Int64.ofInt n) <$> (Arbitrary.arbitrary : Gen Int)
@@ -79,7 +90,8 @@ instance : Arbitrary Kw where
      .nothing, .update, .set, .returning, .delete, .create, .table, .if, .not,
      .exists, .strict, .primary, .key, .unique, .null, .integer, .text, .is,
      .and, .or, .in, .like, .coalesce, .true, .false, .group, .having, .count,
-     .sum, .min, .max, .alter, .add, .column, .drop, .bigint, .boolean]
+     .sum, .min, .max, .alter, .add, .column, .drop, .bigint, .boolean,
+     .references, .cascade, .restrict, .index, .rename, .to]
     (by decide)
 
 instance : Arbitrary Sym where
@@ -257,11 +269,27 @@ instance : Arbitrary RawCreateTable where
   arbitrary := do
     let t ← genValidIdent
     let ine ← Arbitrary.arbitrary
-    let c1 : ColumnDef := ⟨"id", .int, .primaryKey⟩
-    let c2 : ColumnDef := ⟨"name", .text, .none⟩
-    let c3 : ColumnDef := ⟨"active", .nullableBool, .unique⟩
+    let fk ← (Arbitrary.arbitrary : Gen (Option ForeignKey))
+    let c1 : ColumnDef := ⟨"id", .int, .primaryKey, none⟩
+    let c2 : ColumnDef := ⟨"name", .text, .none, fk⟩
+    let c3 : ColumnDef := ⟨"active", .nullableBool, .unique, none⟩
     let cols ← Gen.oneOf #[pure [c1], pure [c1, c2], pure [c1, c2, c3]] (by simp)
     pure ⟨t, ine, cols⟩
+
+instance : Arbitrary RawCreateIndex where
+  arbitrary := do
+    let i ← genValidIdent
+    let t ← genValidIdent
+    let cols ← Gen.elements [["id"], ["name", "id"], ["a\"b", "qty", "name"]] (by decide)
+    let uniq ← Arbitrary.arbitrary
+    let ine ← Arbitrary.arbitrary
+    pure ⟨i, t, cols, uniq, ine⟩
+
+instance : Arbitrary RawDropIndex where
+  arbitrary := do
+    let i ← genValidIdent
+    let ie ← Arbitrary.arbitrary
+    pure ⟨i, ie⟩
 
 instance : Arbitrary RawStmt where
   arbitrary := Gen.oneOf #[
@@ -269,6 +297,8 @@ instance : Arbitrary RawStmt where
     RawStmt.insert <$> Arbitrary.arbitrary,
     RawStmt.update <$> Arbitrary.arbitrary,
     RawStmt.delete <$> Arbitrary.arbitrary,
-    RawStmt.createTable <$> Arbitrary.arbitrary]
+    RawStmt.createTable <$> Arbitrary.arbitrary,
+    RawStmt.createIndex <$> Arbitrary.arbitrary,
+    RawStmt.dropIndex <$> Arbitrary.arbitrary]
 
 end LeanquillAudit

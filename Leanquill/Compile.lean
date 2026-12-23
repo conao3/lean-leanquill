@@ -186,6 +186,18 @@ def Dialect.tableSuffix : Dialect → List SqlToken
   | .sqlite => [.lex (.kw .strict)]
   | .postgres => []
 
+def emitOnDelete : Option FkAction → List SqlToken
+  | none => []
+  | some .cascade => [.lex (.kw .on), .lex (.kw .delete), .lex (.kw .cascade)]
+  | some .setNull => [.lex (.kw .on), .lex (.kw .delete), .lex (.kw .set), .lex (.kw .null)]
+  | some .restrict => [.lex (.kw .on), .lex (.kw .delete), .lex (.kw .restrict)]
+
+def emitReferences : Option ForeignKey → List SqlToken
+  | none => []
+  | some fk =>
+    [.lex (.kw .references), .lex (.ident fk.table), .lex (.sym .lparen), .lex (.ident fk.column),
+      .lex (.sym .rparen)] ++ emitOnDelete fk.onDelete
+
 def emitColumnDefFor (d : Dialect) (c : ColumnDef) : List SqlToken :=
   let constr :=
     match c.constraint with
@@ -193,7 +205,8 @@ def emitColumnDefFor (d : Dialect) (c : ColumnDef) : List SqlToken :=
     | .primaryKey => [.lex (.kw .primary), .lex (.kw .key)]
     | .unique => [.lex (.kw .unique)]
   let nn := if c.sqlType.nullable then [] else [.lex (.kw .not), .lex (.kw .null)]
-  [.lex (.ident c.name), .lex (.kw (d.typeKw c.sqlType.prim))] ++ constr ++ nn
+  [.lex (.ident c.name), .lex (.kw (d.typeKw c.sqlType.prim))] ++ constr ++ nn ++
+    emitReferences c.references
 
 def emitColumnDef : ColumnDef → List SqlToken :=
   emitColumnDefFor .sqlite
@@ -216,6 +229,30 @@ def emitCreateTableFor (d : Dialect) (q : RawCreateTable) : List SqlToken :=
 def emitCreateTable : RawCreateTable → List SqlToken :=
   emitCreateTableFor .sqlite
 
+def emitCreateIndex (q : RawCreateIndex) : List SqlToken :=
+  let uniq := if q.unique then [.lex (.kw .unique)] else []
+  let ine := if q.ifNotExists then [.lex (.kw .if), .lex (.kw .not), .lex (.kw .exists)] else []
+  [.lex (.kw .create)] ++ uniq ++ [.lex (.kw .index)] ++ ine ++
+    [.lex (.ident q.indexName), .lex (.kw .on), .lex (.ident q.tableName), .lex (.sym .lparen)] ++
+    emitIdentList q.columns ++ [.lex (.sym .rparen)]
+
+def emitDropIndex (q : RawDropIndex) : List SqlToken :=
+  let ie := if q.ifExists then [.lex (.kw .if), .lex (.kw .exists)] else []
+  [.lex (.kw .drop), .lex (.kw .index)] ++ ie ++ [.lex (.ident q.indexName)]
+
+/-- Comma-separated columns qualified by `tableAlias`. -/
+def emitQcolList (tableAlias : String) : List String → List SqlToken
+  | [] => []
+  | [c] => [.lex (.qcol tableAlias c)]
+  | c :: cs => .lex (.qcol tableAlias c) :: .lex (.sym .comma) :: emitQcolList tableAlias cs
+
+/-- `INSERT INTO target (cols) SELECT source.cols FROM source`, used by table rebuilds. The selected
+columns are qualified, so SQLite rejects a missing column instead of copying its name as text. -/
+def emitCopyRows (source target : String) (cols : List String) : List SqlToken :=
+  [.lex (.kw .insert), .lex (.kw .into), .lex (.ident target), .lex (.sym .lparen)] ++
+    emitIdentList cols ++ [.lex (.sym .rparen), .lex (.kw .select)] ++
+    emitQcolList source cols ++ [.lex (.kw .from), .lex (.ident source)]
+
 /-- Emit any `RawStmt` into a `List SqlToken` for dialect `d`.
 Only `CREATE TABLE` depends on the dialect. -/
 def emitStmtFor (d : Dialect) : RawStmt → List SqlToken
@@ -224,6 +261,8 @@ def emitStmtFor (d : Dialect) : RawStmt → List SqlToken
   | .update q => emitUpdate q
   | .delete q => emitDelete q
   | .createTable q => emitCreateTableFor d q
+  | .createIndex q => emitCreateIndex q
+  | .dropIndex q => emitDropIndex q
 
 /-- Emit any `RawStmt` into a SQLite `List SqlToken`. -/
 def emitStmt : RawStmt → List SqlToken :=
@@ -418,10 +457,18 @@ private theorem emitLimitClause_params (lo : Option LimitOffset) :
     | none => simp [emitLimitClause, h, tokenParams]
     | some _ => simp [emitLimitClause, h, tokenParams]
 
+private theorem emitReferences_params (fk : Option ForeignKey) :
+    tokenParams (emitReferences fk) = [] := by
+  match fk with
+  | none => rfl
+  | some ⟨_, _, none⟩ => rfl
+  | some ⟨_, _, some a⟩ => cases a <;> rfl
+
 theorem emitColumnDefFor_params (d : Dialect) (c : ColumnDef) :
     tokenParams (emitColumnDefFor d c) = [] := by
   unfold emitColumnDefFor
-  cases c.constraint <;> cases c.sqlType.nullable <;> simp [tokenParams]
+  cases c.constraint <;> cases c.sqlType.nullable <;>
+    simp [tokenParams, emitReferences_params]
 
 private theorem emitColumnDefListFor_params (d : Dialect) (cs : List ColumnDef) :
     tokenParams (emitColumnDefListFor d cs) = [] := by
@@ -439,6 +486,28 @@ theorem emitCreateTableFor_params (d : Dialect) (q : RawCreateTable) :
   cases h : q.ifNotExists <;> cases d <;>
     simp [emitCreateTableFor, h, Dialect.tableSuffix, tokenParams_append, tokenParams,
       emitColumnDefListFor_params]
+
+private theorem emitCreateIndex_params (q : RawCreateIndex) :
+    tokenParams (emitCreateIndex q) = [] := by
+  cases hu : q.unique <;> cases hi : q.ifNotExists <;>
+    simp [emitCreateIndex, hu, hi, tokenParams_append, tokenParams, emitIdentList_params]
+
+private theorem emitDropIndex_params (q : RawDropIndex) :
+    tokenParams (emitDropIndex q) = [] := by
+  cases hi : q.ifExists <;> simp [emitDropIndex, hi, tokenParams]
+
+private theorem emitQcolList_params (a : String) (cs : List String) :
+    tokenParams (emitQcolList a cs) = [] := by
+  induction cs with
+  | nil => rfl
+  | cons c rest ih =>
+    cases rest with
+    | nil => rfl
+    | cons c2 rest2 => simpa [emitQcolList, tokenParams] using ih
+
+theorem emitCopyRows_params (source target : String) (cols : List String) :
+    tokenParams (emitCopyRows source target cols) = [] := by
+  simp [emitCopyRows, tokenParams_append, tokenParams, emitIdentList_params, emitQcolList_params]
 
 /-- Emitted parameter tokens appear in `collectStmtParams` order in every dialect. -/
 theorem emitStmtFor_params (d : Dialect) (stmt : RawStmt) :
@@ -458,6 +527,8 @@ theorem emitStmtFor_params (d : Dialect) (stmt : RawStmt) :
     simp [emitStmtFor, emitDelete, collectStmtParams, collectDeleteParams, tokenParams_append, tokenParams,
       emitWhere_params, emitReturning_params]
   | createTable q => exact emitCreateTableFor_params d q
+  | createIndex q => exact emitCreateIndex_params q
+  | dropIndex q => exact emitDropIndex_params q
 
 theorem emitStmt_params (stmt : RawStmt) :
     tokenParams (emitStmt stmt) = collectStmtParams stmt :=
@@ -650,6 +721,10 @@ theorem emitStmtFor_erase (d : Dialect) (stmt : RawStmt) :
       emitWhere_erase, emitReturning_erase]
   | createTable q =>
     exact (map_eraseToken_of_no_params _ (emitCreateTableFor_params d q)).symm
+  | createIndex q =>
+    exact (map_eraseToken_of_no_params _ (emitCreateIndex_params q)).symm
+  | dropIndex q =>
+    exact (map_eraseToken_of_no_params _ (emitDropIndex_params q)).symm
 
 theorem emitStmt_erase (stmt : RawStmt) :
     emitStmt (eraseRawStmt stmt) = (emitStmt stmt).map eraseToken :=

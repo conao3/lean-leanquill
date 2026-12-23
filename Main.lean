@@ -14,7 +14,7 @@ private abbrev itemsSchema : Schema :=
 
 private abbrev notesSchema : Schema :=
   [ .int "id" .primaryKey
-  , .int "item_id"
+  , .int "item_id" .none (some { table := "items", column := "id", onDelete := some .cascade })
   , .nullText "body"
   ]
 
@@ -57,6 +57,16 @@ private abbrev itemsSchemaV2 : Schema :=
 
 private def itemsV2 : Table "items" itemsSchemaV2 := {}
 
+private abbrev itemsSchemaV3 : Schema :=
+  [ .int "id" .primaryKey
+  , .text "name" .unique
+  , .text "sku" .unique
+  , .int "quantity"
+  , .nullText "origin"
+  ]
+
+private def itemsV3 : Table "items" itemsSchemaV3 := {}
+
 private def showCompiled (label : String) (res : Except CompileError CompiledSql) : IO Unit := do
   match res with
   | .ok c =>
@@ -67,8 +77,15 @@ private def showCompiled (label : String) (res : Except CompileError CompiledSql
   | .error e =>
     throw (.userError s!"Compilation failed for {label}: {repr e}")
 
+private def showMigration (ops : List MigrationOp) : IO Unit := do
+  for op in ops do
+    match compileMigrationOp op with
+    | .ok stmts => stmts.forM fun stmt => IO.println s!"sql:    {stmt.sql}"
+    | .error e => throw (.userError s!"Migration compilation failed: {repr e}")
+
 def main : IO Unit := do
   let db ← Database.openMemory
+  db.enableForeignKeys
 
   let ddlItems := createTable items (ifNotExists := true)
   let ddlNotes := createTable notes (ifNotExists := true)
@@ -157,13 +174,28 @@ def main : IO Unit := do
   IO.println s!"rows:   {repr stockRows}"
 
   IO.println "-- 8. Schema migration (ADD COLUMN, then an idempotent re-run)"
-  for op in ← db.planTableMigration itemsV2 do
-    match compileMigrationOp op with
-    | .ok stmts => stmts.forM fun stmt => IO.println s!"sql:    {stmt.sql}"
-    | .error e => throw (.userError s!"Migration compilation failed: {repr e}")
+  showMigration (← db.planTableMigration itemsV2)
   let applied ← db.migrateTable itemsV2
   let rerun ← db.migrateTable itemsV2
   IO.println s!"applied: {applied.length}, re-run: {rerun.length}"
 
-  showCompiled "9. PostgreSQL dialect (compile only)" (ddlItems.compileFor .postgres)
-  showCompiled "10. PostgreSQL placeholders" (stockByName.compileFor .postgres)
+  showCompiled "9. Foreign key" ddlNotes.compile
+  let orphan := insertInto notes |>.col "item_id" (99 : Int64) |>.build
+  let rejected ← try let _ ← db.execInsert orphan; pure false catch _ => pure true
+  IO.println s!"note for a missing item rejected: {rejected}"
+
+  let notesByItem := createIndex notes "notes_by_item" ["item_id"]
+  showCompiled "10. CREATE INDEX (columns checked against the schema)" notesByItem.compile
+  db.createIndex notesByItem
+
+  IO.println "-- 11. Table rebuild that copies every row (reorder columns, add UNIQUE)"
+  let rebuildPlan ← db.planTableMigration itemsV3
+  showMigration rebuildPlan
+  let before := (← db.query (fromTable itemsV2 |>.selectAll)).length
+  let _ ← db.migrateTable itemsV3
+  let after := (← db.query (fromTable itemsV3 |>.selectAll)).length
+  let notesLeft := (← db.query (fromTable notes |>.selectAll)).length
+  IO.println s!"destructive: {isDestructiveMigration rebuildPlan}, items: {before} -> {after}, notes: {notesLeft}"
+
+  showCompiled "12. PostgreSQL dialect (compile only)" (ddlItems.compileFor .postgres)
+  showCompiled "13. PostgreSQL placeholders" (stockByName.compileFor .postgres)

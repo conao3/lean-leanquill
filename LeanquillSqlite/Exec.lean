@@ -105,6 +105,19 @@ def createTable {name : String} {s : Schema} (sess : Session)
   let st ← sess.ref.get
   st.db.exec compiled.sql
 
+/-- Execute a `CREATE [UNIQUE] INDEX` DDL statement (not cached). -/
+def createIndex {name : String} {s : Schema} (sess : Session)
+    (q : CreateIndexQuery name s) : IO Unit := do
+  let compiled ← compileOrThrow q.compile
+  let st ← sess.ref.get
+  st.db.exec compiled.sql
+
+/-- Execute a `DROP INDEX` DDL statement (not cached). -/
+def dropIndex (sess : Session) (q : DropIndexQuery) : IO Unit := do
+  let compiled ← compileOrThrow q.compile
+  let st ← sess.ref.get
+  st.db.exec compiled.sql
+
 /-- Execute a typed `SELECT` query and decode every row into `Row out`. -/
 def query {sc : Scope} {out : Schema} (sess : Session) (q : SelectQuery sc out) :
     IO (List (Row out)) := do
@@ -244,7 +257,63 @@ def queryRaw (sess : Session) (raw : RawSql) (out : Schema) : IO (List (Row out)
       stmt.clearBindings
     catch _ => pure ()
 
-/-- Verify at startup that a live SQLite table matches a declared `Table` schema via `PRAGMA table_info`. -/
+private def pragmaRows (sess : Session) (sql : String) (read : SQLite.Stmt → IO α) :
+    IO (List α) := do
+  let st ← sess.ref.get
+  let stmt ← st.db.prepare sql
+  try
+    let mut rows : Array α := #[]
+    while ← stmt.step do
+      rows := rows.push (← read stmt)
+    return rows.toList
+  finally
+    try
+      stmt.reset
+    catch _ => pure ()
+
+/-- Whether SQLite enforces foreign keys on this connection (`PRAGMA foreign_keys`). -/
+def foreignKeysEnabled (sess : Session) : IO Bool := do
+  return (← pragmaRows sess "PRAGMA foreign_keys" (·.columnInt64 0)) == [1]
+
+/-- Enforce foreign keys on this connection with `PRAGMA foreign_keys = ON`. SQLite does not enforce
+them by default and ignores the change inside a transaction, which is reported as an error. -/
+def enableForeignKeys (sess : Session) : IO Unit := do
+  let st ← sess.ref.get
+  st.db.exec "PRAGMA foreign_keys = ON"
+  if !(← sess.foreignKeysEnabled) then
+    throw (.userError "Cannot enable foreign keys inside a transaction")
+
+/-- Read the foreign keys of a table via `PRAGMA foreign_key_list` as `(column, foreign key)` pairs.
+Throws if one cannot be represented as a `ForeignKey`. -/
+private def foreignKeys (sess : Session) (tableName : String) : IO (List (String × ForeignKey)) := do
+  let unsupported {β : Type} (what : String) : IO β :=
+    throw (.userError s!"Table '{tableName}' has {what}, which Schema cannot represent")
+  let rows ← pragmaRows sess ("PRAGMA foreign_key_list(" ++ quoteIdent tableName ++ ")") fun stmt => do
+    let refColumn ← match ← stmt.columnType 4 with
+      | .null => pure none
+      | _ => some <$> stmt.columnText 4
+    return (← stmt.columnInt64 1, ← stmt.columnText 2, ← stmt.columnText 3, refColumn,
+      ← stmt.columnText 5, ← stmt.columnText 6)
+  let mut found : Array (String × ForeignKey) := #[]
+  for (seq, table, column, refColumn, onUpdate, onDelete) in rows do
+    if seq != 0 then
+      unsupported "a composite foreign key"
+    let some refColumn := refColumn | unsupported "a foreign key without a referenced column"
+    if onUpdate != "NO ACTION" then
+      unsupported s!"a foreign key with ON UPDATE {onUpdate}"
+    let action ← match onDelete with
+      | "NO ACTION" => pure none
+      | "CASCADE" => pure (some FkAction.cascade)
+      | "SET NULL" => pure (some FkAction.setNull)
+      | "RESTRICT" => pure (some FkAction.restrict)
+      | other => unsupported s!"a foreign key with ON DELETE {other}"
+    if found.any (·.1 == column) then
+      unsupported s!"several foreign keys on column '{column}'"
+    found := found.push (column, { table, column := refColumn, onDelete := action })
+  return found.toList
+
+/-- Verify at startup that a live SQLite table matches a declared `Table` schema via `PRAGMA table_info`
+and `PRAGMA foreign_key_list`. -/
 def verifyTableSchema {name : String} {s : Schema} (sess : Session) (_t : Table name s) :
     IO (Except String Unit) := do
   let st ← sess.ref.get
@@ -275,21 +344,12 @@ def verifyTableSchema {name : String} {s : Schema} (sess : Session) (_t : Table 
       let expPk := exp.constraint == .primaryKey
       if apk != expPk then
         return .error s!"Table '{name}.{aname}' PRIMARY KEY mismatch: expected {expPk}, found {apk}"
+    let fks ← try sess.foreignKeys name catch err => return .error (toString err)
+    for exp in s do
+      let live := fks.lookup exp.name
+      if live != exp.references then
+        return .error s!"Table '{name}.{exp.name}' REFERENCES mismatch: expected {repr exp.references}, found {repr live}"
     return .ok ()
-  finally
-    try
-      stmt.reset
-    catch _ => pure ()
-
-private def pragmaRows (sess : Session) (sql : String) (read : SQLite.Stmt → IO α) :
-    IO (List α) := do
-  let st ← sess.ref.get
-  let stmt ← st.db.prepare sql
-  try
-    let mut rows : Array α := #[]
-    while ← stmt.step do
-      rows := rows.push (← read stmt)
-    return rows.toList
   finally
     try
       stmt.reset
@@ -309,8 +369,8 @@ private def uniqueColumns (sess : Session) (tableName : String) : IO (List Strin
         throw (.userError s!"Table '{tableName}' has a multi-column UNIQUE constraint, which Schema cannot represent")
   return found.toList
 
-/-- Read the live columns of a table via `PRAGMA table_info` and `PRAGMA index_list`.
-Returns `none` if the table does not exist, and throws if a column type or constraint cannot be
+/-- Read the live columns of a table via `PRAGMA table_info`, `PRAGMA index_list`, and
+`PRAGMA foreign_key_list`. Returns `none` if the table does not exist, and throws if a column type or constraint cannot be
 represented as a `Schema`. SQLite stores `Bool` as `INTEGER`, so such columns are read back as `Int64`
 columns (see `Schema.sqliteLiveNorm`). -/
 def inspectTableSchema (sess : Session) (tableName : String) : IO (Option Schema) := do
@@ -327,6 +387,7 @@ def inspectTableSchema (sess : Session) (tableName : String) : IO (Option Schema
   if (cols.filter (·.2.2.2)).length > 1 then
     throw (.userError s!"Table '{tableName}' has a composite PRIMARY KEY, which Schema cannot represent")
   let uniques ← uniqueColumns sess tableName
+  let fks ← sess.foreignKeys tableName
   let schema ← cols.mapM fun (colName, colType, notNull, pk) => do
     let prim ← match colType.toUpper with
       | "INTEGER" => pure SqlPrim.int
@@ -335,7 +396,8 @@ def inspectTableSchema (sess : Session) (tableName : String) : IO (Option Schema
         throw (.userError s!"Table '{tableName}.{colName}' has unsupported column type {other}")
     let constraint : ColumnConstraint :=
       if pk then .primaryKey else if uniques.contains colName then .unique else .none
-    return ({ name := colName, sqlType := ⟨prim, !notNull⟩, constraint } : ColumnDef)
+    return ({ name := colName, sqlType := ⟨prim, !notNull⟩, constraint,
+              references := fks.lookup colName } : ColumnDef)
   return some schema
 
 /-- Plan the migration from the live table to the declared `Table` schema. Both sides are
@@ -348,16 +410,60 @@ def planTableMigration {name : String} {s : Schema} (sess : Session) (_t : Table
   return plan.map fun
     | .createTable n _ => .createTable n s
     | .recreateTable n _ => .recreateTable n s
+    | .rebuildTable n tmp _ copyCols lostCols => .rebuildTable n tmp s copyCols lostCols
     | .addColumn n col => .addColumn n ((s.find? (·.name == col.name)).getD col)
     | op => op
 
-/-- Migrate the live table to the declared `Table` schema and return the executed operations.
+/-- Tables with a foreign key to `tableName`, compared case-insensitively as SQLite does. -/
+private def referencingTables (sess : Session) (tableName : String) : IO (List String) := do
+  let tables ← pragmaRows sess "SELECT name FROM sqlite_schema WHERE type = 'table'" (·.columnText 0)
+  tables.filterM fun table => do
+    let targets ← pragmaRows sess ("PRAGMA foreign_key_list(" ++ quoteIdent table ++ ")") (·.columnText 2)
+    return targets.any (·.toLower == tableName.toLower)
 
-A plan that discards data (`isDestructiveMigration`) is rejected before any statement runs unless
-`allowDestructive := true`. All statements run inside a savepoint, so a failure restores the
-previous schema and rows. This also works inside `Database.transaction`. -/
-def migrateTable {name : String} {s : Schema} (sess : Session) (t : Table name s)
-    (allowDestructive : Bool := false) : IO (List MigrationOp) := do
+/-- Number of rows violating a foreign key in the given tables. -/
+private def foreignKeyViolations (sess : Session) (tables : List String) : IO Nat := do
+  let counts ← tables.mapM fun table =>
+    pragmaRows sess ("PRAGMA foreign_key_check(" ++ quoteIdent table ++ ")") fun _ => pure ()
+  return (counts.map (·.length)).sum
+
+/-- Separately created indexes and triggers of a table as `(name, sql)`, with triggers last. SQLite
+drops them together with the table. -/
+private def dependentObjects (sess : Session) (tableName : String) : IO (List (String × String)) := do
+  let rows ← pragmaRows sess
+    "SELECT tbl_name, name, sql FROM sqlite_schema WHERE type IN ('index', 'trigger') AND sql IS NOT NULL ORDER BY type"
+    fun stmt => return (← stmt.columnText 0, ← stmt.columnText 1, ← stmt.columnText 2)
+  return (rows.filter (·.1.toLower == tableName.toLower)).map (·.2)
+
+/-- Columns of an index. Expressions are reported as `none`. -/
+private def indexColumns (sess : Session) (indexName : String) : IO (List (Option String)) :=
+  pragmaRows sess ("PRAGMA index_info(" ++ quoteIdent indexName ++ ")") fun stmt => do
+    match ← stmt.columnType 2 with
+    | .null => return none
+    | _ => some <$> stmt.columnText 2
+
+/-- Run `action` with foreign key enforcement turned off, and turn it back on afterwards. `action`
+receives whether enforcement was turned off by this call: SQLite ignores the change inside a
+transaction. Dropping a table with enforcement on deletes its rows first, which applies
+`ON DELETE` actions to the tables that reference it. -/
+private def suspendForeignKeys (sess : Session) (action : Bool → IO α) : IO α := do
+  let exec (sql : String) : IO Unit := do
+    let st ← sess.ref.get
+    st.db.exec sql
+  if !(← sess.foreignKeysEnabled) then
+    return ← action false
+  exec "PRAGMA foreign_keys = OFF"
+  if ← sess.foreignKeysEnabled then
+    return ← action false
+  try
+    action true
+  finally
+    exec "PRAGMA foreign_keys = ON"
+
+/-- Execute the planned operations inside a savepoint. `suspended` tells whether foreign key
+enforcement was turned off for this migration, so that violations must be checked here. -/
+private def migrateTableIn {name : String} {s : Schema} (sess : Session) (t : Table name s)
+    (allowDestructive suspended : Bool) : IO (List MigrationOp) := do
   let exec (sql : String) : IO Unit := do
     let st ← sess.ref.get
     st.db.exec sql
@@ -367,10 +473,32 @@ def migrateTable {name : String} {s : Schema} (sess : Session) (t : Table name s
     if isDestructiveMigration ops && !allowDestructive then
       let hazards := ops.flatMap classifyMigrationOp
       throw (.userError s!"Refusing destructive migration of table '{name}' without allowDestructive := true: {repr hazards}")
+    let dropsTable := ops.any fun
+      | .recreateTable _ _ | .rebuildTable _ _ _ _ _ => true
+      | _ => false
+    let children ← if dropsTable then sess.referencingTables name else pure []
+    if !children.isEmpty && (← sess.foreignKeysEnabled) then
+      throw (.userError s!"Cannot rebuild table '{name}' inside a transaction while foreign keys are enforced: dropping it would apply ON DELETE actions to {children}")
+    -- A table that is referenced through a non-unique column cannot be checked, so any violation
+    -- remaining after the migration is reported in that case.
+    let related := name :: children.filter (·.toLower != name.toLower)
+    let before ← if suspended && dropsTable then
+        try sess.foreignKeyViolations related catch _ => pure 0
+      else pure 0
+    let objects ← if dropsTable then sess.dependentObjects name else pure []
+    let indexes ← objects.mapM fun (object, _) => sess.indexColumns object
     for op in ops do
       match compileMigrationOp op with
       | .ok stmts => stmts.forM fun stmt => exec stmt.sql
       | .error err => throw (.userError s!"Migration compilation failed: {repr err}")
+    for ((object, sql), columns) in objects.zip indexes do
+      exec sql
+      if (← sess.indexColumns object) != columns then
+        throw (.userError s!"Index '{object}' uses a column that is missing from the declared schema of '{name}'. Drop the index first")
+    if suspended && dropsTable then
+      let after ← sess.foreignKeyViolations related
+      if after > before then
+        throw (.userError s!"Migrating table '{name}' would leave {after} rows violating a foreign key")
     if !ops.isEmpty then
       let remaining ← sess.planTableMigration t
       if !remaining.isEmpty then
@@ -384,12 +512,45 @@ def migrateTable {name : String} {s : Schema} (sess : Session) (t : Table name s
     catch _ => pure ()
     throw err
 
+/-- Migrate the live table to the declared `Table` schema and return the executed operations.
+
+A plan that discards data (`isDestructiveMigration`) is rejected before any statement runs unless
+`allowDestructive := true`. All statements run inside a savepoint, so a failure restores the
+previous schema and rows. This also works inside `Database.transaction`.
+
+A plan that replaces the table (`rebuildTable` or `recreateTable`) also recreates its separately
+created indexes and triggers. While it runs, foreign key enforcement is suspended, and the
+migration fails if it would leave new violations. SQLite cannot suspend enforcement inside a
+transaction, so replacing a table that other tables reference is refused there. -/
+def migrateTable {name : String} {s : Schema} (sess : Session) (t : Table name s)
+    (allowDestructive : Bool := false) : IO (List MigrationOp) :=
+  sess.suspendForeignKeys (sess.migrateTableIn t allowDestructive)
+
+/-- `migrateTable` in its own immediate transaction. -/
+private def migrateTableImmediate {name : String} {s : Schema} (sess : Session) (t : Table name s)
+    (allowDestructive : Bool := false) : IO (List MigrationOp) :=
+  sess.suspendForeignKeys fun suspended =>
+    sess.transaction (fun tx => tx.migrateTableIn t allowDestructive suspended) .immediate
+
 end Session
 
 namespace Database
 
 def createTable {name : String} {s : Schema} (db : Database) (q : CreateTableQuery name s) : IO Unit :=
   db.withSession (·.createTable q)
+
+def createIndex {name : String} {s : Schema} (db : Database) (q : CreateIndexQuery name s) : IO Unit :=
+  db.withSession (·.createIndex q)
+
+def dropIndex (db : Database) (q : DropIndexQuery) : IO Unit :=
+  db.withSession (·.dropIndex q)
+
+/-- Enforce foreign keys on this connection (see `Session.enableForeignKeys`). -/
+def enableForeignKeys (db : Database) : IO Unit :=
+  db.withSession (·.enableForeignKeys)
+
+def foreignKeysEnabled (db : Database) : IO Bool :=
+  db.withSession (·.foreignKeysEnabled)
 
 def query {sc : Scope} {out : Schema} (db : Database) (q : SelectQuery sc out) : IO (List (Row out)) :=
   db.withSession (·.query q)
@@ -462,7 +623,7 @@ def planTableMigration {name : String} {s : Schema} (db : Database) (t : Table n
 /-- Migrate a table in its own immediate transaction (see `Session.migrateTable`). -/
 def migrateTable {name : String} {s : Schema} (db : Database) (t : Table name s)
     (allowDestructive : Bool := false) : IO (List MigrationOp) :=
-  db.transaction (·.migrateTable t allowDestructive) .immediate
+  db.withSession (·.migrateTableImmediate t allowDestructive)
 
 end Database
 

@@ -175,6 +175,20 @@ structure RawCreateTable where
   columns : List ColumnDef
   deriving DecidableEq, Repr, Inhabited
 
+/-- `CREATE [UNIQUE] INDEX` over plain columns of one table. -/
+structure RawCreateIndex where
+  indexName : String
+  tableName : String
+  columns : List String
+  unique : Bool := false
+  ifNotExists : Bool := false
+  deriving DecidableEq, Repr, Inhabited
+
+structure RawDropIndex where
+  indexName : String
+  ifExists : Bool := false
+  deriving DecidableEq, Repr, Inhabited
+
 /-- Type-erased SQL statement AST. -/
 inductive RawStmt where
   | select (q : RawSelect)
@@ -182,6 +196,8 @@ inductive RawStmt where
   | update (q : RawUpdate)
   | delete (q : RawDelete)
   | createTable (q : RawCreateTable)
+  | createIndex (q : RawCreateIndex)
+  | dropIndex (q : RawDropIndex)
   deriving DecidableEq, Repr, Inhabited
 
 /-! ## Parameter erasure and collection -/
@@ -247,6 +263,8 @@ def eraseRawStmt : RawStmt → RawStmt
   | .update q => .update (eraseRawUpdate q)
   | .delete q => .delete (eraseRawDelete q)
   | .createTable q => .createTable q
+  | .createIndex q => .createIndex q
+  | .dropIndex q => .dropIndex q
 
 /-- Collect bound parameters in SQL emission order (left-to-right). -/
 def collectExprParams : RawExpr → List TypedParam
@@ -307,6 +325,8 @@ def collectStmtParams : RawStmt → List TypedParam
   | .update q => collectUpdateParams q
   | .delete q => collectDeleteParams q
   | .createTable _ => []
+  | .createIndex _ => []
+  | .dropIndex _ => []
 
 /-! ## Structural validity of raw statements -/
 
@@ -399,12 +419,25 @@ def validRawDelete (q : RawDelete) : Bool :=
 def validRawCreateTable (q : RawCreateTable) : Bool :=
   validIdent q.tableName && validSchema q.columns
 
+/-- Valid index: valid names and a non-empty list of distinct columns. -/
+def validRawCreateIndex (q : RawCreateIndex) : Bool :=
+  validIdent q.indexName &&
+  validIdent q.tableName &&
+  !q.columns.isEmpty &&
+  q.columns.all validIdent &&
+  uniqueNames q.columns
+
+def validRawDropIndex (q : RawDropIndex) : Bool :=
+  validIdent q.indexName
+
 def validRawStmt : RawStmt → Bool
   | .select q => validRawSelect q
   | .insert q => validRawInsert q
   | .update q => validRawUpdate q
   | .delete q => validRawDelete q
   | .createTable q => validRawCreateTable q
+  | .createIndex q => validRawCreateIndex q
+  | .dropIndex q => validRawDropIndex q
 
 theorem hasAgg_erase (e : RawExpr) : (eraseRawExpr e).hasAgg = e.hasAgg := by
   induction e with
@@ -486,6 +519,8 @@ theorem validRawStmt_erase (stmt : RawStmt) :
   | delete q =>
     simp only [eraseRawStmt, eraseRawDelete, validRawStmt, validRawDelete, hopt, hrets]
   | createTable q => rfl
+  | createIndex q => rfl
+  | dropIndex q => rfl
 
 /-! ## Independent decidable type checker on RawExpr and RawSelect -/
 
@@ -582,7 +617,7 @@ def checkRawProjections (sc : Scope) : List RawProj → Except CheckError Schema
     if !validIdent p.alias then throw (.invalidProjectionAlias p.alias)
     let t ← checkRawExpr sc p.expr
     let rest ← checkRawProjections sc ps
-    .ok (⟨p.alias, t, .none⟩ :: rest)
+    .ok (⟨p.alias, t, .none, none⟩ :: rest)
 
 def checkRawJoins (sc : Scope) : List RawJoin → Except CheckError Unit
   | [] => .ok ()

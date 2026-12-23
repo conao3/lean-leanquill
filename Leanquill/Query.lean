@@ -127,8 +127,7 @@ theorem lowerExpr_valid {sc : Scope} {t : SqlType} (e : Expr sc t)
     rcases inst.mem with ⟨isNull, s, hmSc, c, hmS, hn, _⟩
     simp only [Scope.wellFormed, Bool.and_eq_true, List.all_eq_true] at hwf
     have hentry := hwf.2 (a, isNull, s) hmSc
-    simp only [Bool.and_eq_true, validSchema, List.all_eq_true] at hentry
-    have hcol := hentry.2.1.2 c hmS
+    have hcol := List.all_eq_true.mp (all_validIdent_of_validSchema hentry.2) c hmS
     rw [hn] at hcol
     simp [lowerExpr, validRawExpr, hentry.1, hcol]
   | param _ => rfl
@@ -188,12 +187,12 @@ theorem Scope.wellFormed_cons {sc : Scope} {a : String} {l : Bool} {s : Schema}
 inductive Projection (sc : Scope) : Schema → Type where
   | single {t : SqlType} (alias : String) (e : Expr sc t)
       (hvalid : validIdent alias = true := by decide) :
-      Projection sc [⟨alias, t, .none⟩]
+      Projection sc [⟨alias, t, .none, none⟩]
   | cons {t : SqlType} {rest : Schema} (alias : String) (e : Expr sc t)
       (tail : Projection sc rest)
       (hvalid : validIdent alias = true := by decide)
       (hfresh : (rest.map (·.name)).contains alias = false := by decide) :
-      Projection sc (⟨alias, t, .none⟩ :: rest)
+      Projection sc (⟨alias, t, .none, none⟩ :: rest)
 
 def lowerProjection {sc : Scope} {out : Schema} : Projection sc out → List RawProj
   | .single a e _ => [⟨lowerExpr e, a⟩]
@@ -255,12 +254,12 @@ theorem lowerProjection_check {sc : Scope} {out : Schema} (p : Projection sc out
 inductive AggProjection (sc : Scope) : Schema → Type where
   | single {t : SqlType} (alias : String) (e : AggExpr sc t)
       (hvalid : validIdent alias = true := by decide) :
-      AggProjection sc [⟨alias, t, .none⟩]
+      AggProjection sc [⟨alias, t, .none, none⟩]
   | cons {t : SqlType} {rest : Schema} (alias : String) (e : AggExpr sc t)
       (tail : AggProjection sc rest)
       (hvalid : validIdent alias = true := by decide)
       (hfresh : (rest.map (·.name)).contains alias = false := by decide) :
-      AggProjection sc (⟨alias, t, .none⟩ :: rest)
+      AggProjection sc (⟨alias, t, .none, none⟩ :: rest)
 
 def lowerAggProjection {sc : Scope} {out : Schema} : AggProjection sc out → List RawProj
   | .single a e _ => [⟨lowerAggExpr e, a⟩]
@@ -301,13 +300,13 @@ theorem lowerAggProjection_check {sc : Scope} {out : Schema} (p : AggProjection 
   | cons a e tail hvalid _ ih =>
     simp [lowerAggProjection, checkRawProjections, hvalid, lowerAggExpr_check e hwf, ih, bind, Except.bind]
 
-/-- Normalize column constraints to `.none` for result schemas. -/
+/-- Drop column constraints and foreign keys, which do not apply to result schemas. -/
 @[reducible] def Schema.stripConstraints : Schema → Schema
   | [] => []
-  | c :: cs => ⟨c.name, c.sqlType, .none⟩ :: Schema.stripConstraints cs
+  | c :: cs => ⟨c.name, c.sqlType, .none, none⟩ :: Schema.stripConstraints cs
 
 theorem Schema.stripConstraints_eq_map (s : Schema) :
-    Schema.stripConstraints s = s.map (fun c => ⟨c.name, c.sqlType, .none⟩) := by
+    Schema.stripConstraints s = s.map (fun c => ⟨c.name, c.sqlType, .none, none⟩) := by
   induction s with
   | nil => rfl
   | cons c cs ih => simp [Schema.stripConstraints, ih]
@@ -324,9 +323,8 @@ private def schemaRawProjs (alias : String) (s : Schema) : List RawProj :=
 private theorem schemaRawProjs_returning (alias : String) (s : Schema)
     (hva : validIdent alias = true) (hvs : validSchema s = true) :
     (schemaRawProjs alias s).all validRawReturning = true := by
-  have hvalidCols : s.all (fun c => validIdent c.name) = true := by
-    simp only [validSchema, Bool.and_eq_true] at hvs
-    exact hvs.1.2
+  have hvalidCols : s.all (fun c => validIdent c.name) = true :=
+    all_validIdent_of_validSchema hvs
   apply List.all_eq_true.mpr
   intro p hp
   rcases List.mem_map.mp hp with ⟨c, hmc, rfl⟩
@@ -788,12 +786,12 @@ private theorem schemaRawProjs_check (alias : String) (s : Schema)
     (hvalid : s.all (fun c => validIdent c.name) = true)
     (hsub : ∀ c ∈ s, Scope.lookupCol [(alias, false, s)] alias c.name = some c.sqlType) :
     checkRawProjections [(alias, false, s)] (schemaRawProjs alias s) =
-      .ok (s.map (fun c => ⟨c.name, c.sqlType, .none⟩)) := by
+      .ok (s.map (fun c => ⟨c.name, c.sqlType, .none, none⟩)) := by
   have hgen : ∀ (cs : Schema),
       (∀ c ∈ cs, validIdent c.name = true) →
       (∀ c ∈ cs, Scope.lookupCol [(alias, false, s)] alias c.name = some c.sqlType) →
       checkRawProjections [(alias, false, s)] (schemaRawProjs alias cs) =
-        .ok (cs.map (fun c => ⟨c.name, c.sqlType, .none⟩)) := by
+        .ok (cs.map (fun c => ⟨c.name, c.sqlType, .none, none⟩)) := by
     intro cs
     induction cs with
     | nil =>
@@ -826,9 +824,8 @@ def selectAll {alias : String} {s : Schema}
   have hneP : (schemaRawProjs alias s).isEmpty = false := by
     simp only [validSchema, Bool.and_eq_true, Bool.not_eq_true'] at hvs
     simpa [schemaRawProjs] using hvs.1.1
-  have hvalidCols : s.all (fun c => validIdent c.name) = true := by
-    simp only [validSchema, Bool.and_eq_true] at hvs
-    exact hvs.1.2
+  have hvalidCols : s.all (fun c => validIdent c.name) = true :=
+    all_validIdent_of_validSchema hvs
   have huniqCols : uniqueNames (s.map (·.name)) = true := by
     simp only [validSchema, Bool.and_eq_true] at hvs
     exact hvs.2
@@ -1268,5 +1265,62 @@ def createTable {name : String} {s : Schema} (t : Table name s) (ifNotExists : B
     CreateTableQuery name s where
   raw := { tableName := name, ifNotExists := ifNotExists, columns := s }
   rawValid := by simp [validRawCreateTable, t.validName, t.validCols]
+
+/-! ## Typed CREATE INDEX and DROP INDEX -/
+
+structure CreateIndexQuery (tableName : String) (s : Schema) where
+  raw : RawCreateIndex
+  rawValid : validRawCreateIndex raw = true
+  tableEq : raw.tableName = tableName
+  columnsExist : ∀ n ∈ raw.columns, ∃ c, c ∈ s ∧ c.name = n
+
+def CreateIndexQuery.toRaw {name : String} {s : Schema} (q : CreateIndexQuery name s) : RawStmt :=
+  .createIndex q.raw
+
+/-- Compile for an explicit SQL dialect. -/
+def CreateIndexQuery.compileFor (d : Dialect) {name : String} {s : Schema} (q : CreateIndexQuery name s) :
+    Except CompileError CompiledSql :=
+  compileRawFor d q.toRaw
+
+/-- Compile for SQLite. -/
+def CreateIndexQuery.compile {name : String} {s : Schema} (q : CreateIndexQuery name s) :
+    Except CompileError CompiledSql :=
+  q.compileFor .sqlite
+
+/-- Build a `CREATE [UNIQUE] INDEX` statement on declared columns of `t`. Unknown columns, an
+empty or repeated column list, and invalid index names are rejected during elaboration. -/
+def createIndex {name : String} {s : Schema} (t : Table name s) (indexName : String)
+    (columns : List String) [hcols : HasCols s columns]
+    (unique : Bool := false) (ifNotExists : Bool := false)
+    (hname : validIdent indexName = true := by decide)
+    (hne : columns.isEmpty = false := by decide)
+    (hdistinct : uniqueNames columns = true := by decide) :
+    CreateIndexQuery name s where
+  raw := { indexName, tableName := name, columns, unique, ifNotExists }
+  rawValid := by
+    simp [validRawCreateIndex, hname, t.validName, hne, hcols.validIdent t.validCols, hdistinct]
+  tableEq := rfl
+  columnsExist := hcols.mem
+
+structure DropIndexQuery where
+  raw : RawDropIndex
+  rawValid : validRawDropIndex raw = true
+
+def DropIndexQuery.toRaw (q : DropIndexQuery) : RawStmt :=
+  .dropIndex q.raw
+
+/-- Compile for an explicit SQL dialect. -/
+def DropIndexQuery.compileFor (d : Dialect) (q : DropIndexQuery) : Except CompileError CompiledSql :=
+  compileRawFor d q.toRaw
+
+/-- Compile for SQLite. -/
+def DropIndexQuery.compile (q : DropIndexQuery) : Except CompileError CompiledSql :=
+  q.compileFor .sqlite
+
+/-- Build a `DROP INDEX` statement. -/
+def dropIndex (indexName : String) (ifExists : Bool := false)
+    (hname : validIdent indexName = true := by decide) : DropIndexQuery where
+  raw := { indexName, ifExists }
+  rawValid := hname
 
 end Leanquill

@@ -35,9 +35,22 @@ theorem uniqueNames_iff_nodup (xs : List String) :
       · exfalso
         exact hnot (List.contains_iff_mem.mp hc)
 
+/-- Check whether a column's foreign key, if any, names a valid table and column. -/
+def validReferences (c : ColumnDef) : Bool :=
+  c.references.all (fun fk => validIdent fk.table && validIdent fk.column)
+
+/-- Check whether a column definition has valid identifiers. -/
+def validColumnDef (c : ColumnDef) : Bool :=
+  validIdent c.name && validReferences c
+
 /-- Check whether a table schema is non-empty, has valid identifiers, and has unique column names. -/
 def validSchema (s : Schema) : Bool :=
-  !s.isEmpty && s.all (fun c => validIdent c.name) && uniqueNames (s.map (·.name))
+  !s.isEmpty && s.all validColumnDef && uniqueNames (s.map (·.name))
+
+theorem all_validIdent_of_validSchema {s : Schema} (h : validSchema s = true) :
+    s.all (fun c => validIdent c.name) = true := by
+  simp only [validSchema, Bool.and_eq_true, List.all_eq_true, validColumnDef] at h
+  exact List.all_eq_true.mpr fun c hc => (h.1.2 c hc).1
 
 /-- Look up a column's `SqlType` by name in a `Schema`. -/
 def Schema.lookupType : Schema → String → Option SqlType
@@ -126,15 +139,39 @@ theorem Scope.lookupCol_eq_of_mem_nodup {sc : Scope} {alias : String}
 class HasCol (s : Schema) (name : String) (p : outParam SqlPrim) (nb : outParam Bool) : Prop where
   mem : ∃ c, c ∈ s ∧ c.name = name ∧ c.sqlType = ⟨p, nb⟩
 
-instance (priority := high) {n : String} {p : SqlPrim} {nb : Bool} {ct : ColumnConstraint} {s : Schema} :
-    HasCol (⟨n, ⟨p, nb⟩, ct⟩ :: s) n p nb where
-  mem := ⟨⟨n, ⟨p, nb⟩, ct⟩, List.mem_cons_self, rfl, rfl⟩
+instance (priority := high) {n : String} {p : SqlPrim} {nb : Bool} {ct : ColumnConstraint}
+    {fk : Option ForeignKey} {s : Schema} :
+    HasCol (⟨n, ⟨p, nb⟩, ct, fk⟩ :: s) n p nb where
+  mem := ⟨⟨n, ⟨p, nb⟩, ct, fk⟩, List.mem_cons_self, rfl, rfl⟩
 
 instance {n : String} {d : ColumnDef} {p : SqlPrim} {nb : Bool} {s : Schema} [h : HasCol s n p nb] :
     HasCol (d :: s) n p nb where
   mem :=
     let ⟨c, hm, hn, ht⟩ := h.mem
     ⟨c, List.mem_cons_of_mem _ hm, hn, ht⟩
+
+/-- Typeclass proof that every name in `names` is a column of `Schema` `s`. -/
+class HasCols (s : Schema) (names : List String) : Prop where
+  mem : ∀ n ∈ names, ∃ c, c ∈ s ∧ c.name = n
+
+instance {s : Schema} : HasCols s [] where
+  mem := by simp
+
+instance {s : Schema} {n : String} {ns : List String} {p : SqlPrim} {nb : Bool}
+    [h : HasCol s n p nb] [hs : HasCols s ns] : HasCols s (n :: ns) where
+  mem := by
+    intro m hm
+    rcases List.mem_cons.mp hm with rfl | hm'
+    · rcases h.mem with ⟨c, hc, hn, _⟩
+      exact ⟨c, hc, hn⟩
+    · exact hs.mem m hm'
+
+theorem HasCols.validIdent {s : Schema} {names : List String} (h : HasCols s names)
+    (hs : validSchema s = true) : names.all Leanquill.validIdent = true := by
+  apply List.all_eq_true.mpr
+  intro n hn
+  rcases h.mem n hn with ⟨c, hc, rfl⟩
+  exact List.all_eq_true.mp (all_validIdent_of_validSchema hs) c hc
 
 /-- Typeclass proof that qualified column `(alias, name)` exists in `Scope` `sc` with type `t`.
 `LEFT JOIN` entries (`isNull = true`) automatically lift column nullability to `true`. -/

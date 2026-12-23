@@ -89,6 +89,7 @@
               pkgs.git
               pkgs.jq
               pkgs.python3
+              pkgs.postgresql
               inputs.leankeel.packages.${system}.default
               config.treefmt.build.wrapper
             ];

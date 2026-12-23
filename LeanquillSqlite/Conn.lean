@@ -50,23 +50,28 @@ def Database.withSession (db : Database) (action : Session → IO α) : IO α :=
       let updated ← ref.get
       set updated
 
+/-- Run a transaction on a session that is not already inside one. Commits on success and rolls back
+on exception. -/
+def Session.transaction (sess : Session) (action : Session → IO α)
+    (mode : SQLite.TransactionMode := .deferred) : IO α := do
+  let st ← sess.ref.get
+  st.db.beginTransaction mode
+  try
+    let res ← action sess
+    let st' ← sess.ref.get
+    st'.db.commit
+    return res
+  catch err =>
+    try
+      let st' ← sess.ref.get
+      st'.db.rollback
+    catch _ => pure ()
+    throw err
+
 /-- Run a database transaction atomically. Commits on success and rolls back on exception. -/
 def Database.transaction (db : Database) (action : Session → IO α)
     (mode : SQLite.TransactionMode := .deferred) : IO α :=
-  db.withSession fun sess => do
-    let st ← sess.ref.get
-    st.db.beginTransaction mode
-    try
-      let res ← action sess
-      let st' ← sess.ref.get
-      st'.db.commit
-      return res
-    catch err =>
-      try
-        let st' ← sess.ref.get
-        st'.db.rollback
-      catch _ => pure ()
-      throw err
+  db.withSession (·.transaction action mode)
 
 /-- Return prepared-statement cache statistics. -/
 def Session.cacheStats (sess : Session) : IO CacheStats := do

@@ -92,32 +92,55 @@ inductive ColumnConstraint where
   | unique
   deriving DecidableEq, Repr, Inhabited
 
+/-- Action on referencing rows when the referenced row is deleted. -/
+inductive FkAction where
+  | cascade
+  | setNull
+  | restrict
+  deriving DecidableEq, Repr, Inhabited
+
+/-- Column-level foreign key `REFERENCES "table" ("column") [ON DELETE ...]`.
+The referenced table and column are names only: SQL requires the referenced column to be a
+`PRIMARY KEY` or `UNIQUE` column of an existing table. `onDelete := none` is `NO ACTION`. -/
+structure ForeignKey where
+  table : String
+  column : String
+  onDelete : Option FkAction := none
+  deriving DecidableEq, Repr, Inhabited
+
 /-- Single column definition in a table or result schema. -/
 structure ColumnDef where
   name : String
   sqlType : SqlType
   constraint : ColumnConstraint := .none
+  references : Option ForeignKey := none
   deriving DecidableEq, Repr, Inhabited
 
 namespace ColumnDef
 
-@[reducible] def int (name : String) (c : ColumnConstraint := .none) : ColumnDef :=
-  ⟨name, .int, c⟩
+@[reducible] def int (name : String) (c : ColumnConstraint := .none)
+    (references : Option ForeignKey := none) : ColumnDef :=
+  ⟨name, .int, c, references⟩
 
-@[reducible] def text (name : String) (c : ColumnConstraint := .none) : ColumnDef :=
-  ⟨name, .text, c⟩
+@[reducible] def text (name : String) (c : ColumnConstraint := .none)
+    (references : Option ForeignKey := none) : ColumnDef :=
+  ⟨name, .text, c, references⟩
 
-@[reducible] def bool (name : String) (c : ColumnConstraint := .none) : ColumnDef :=
-  ⟨name, .bool, c⟩
+@[reducible] def bool (name : String) (c : ColumnConstraint := .none)
+    (references : Option ForeignKey := none) : ColumnDef :=
+  ⟨name, .bool, c, references⟩
 
-@[reducible] def nullInt (name : String) (c : ColumnConstraint := .none) : ColumnDef :=
-  ⟨name, .opt .int, c⟩
+@[reducible] def nullInt (name : String) (c : ColumnConstraint := .none)
+    (references : Option ForeignKey := none) : ColumnDef :=
+  ⟨name, .opt .int, c, references⟩
 
-@[reducible] def nullText (name : String) (c : ColumnConstraint := .none) : ColumnDef :=
-  ⟨name, .opt .text, c⟩
+@[reducible] def nullText (name : String) (c : ColumnConstraint := .none)
+    (references : Option ForeignKey := none) : ColumnDef :=
+  ⟨name, .opt .text, c, references⟩
 
-@[reducible] def nullBool (name : String) (c : ColumnConstraint := .none) : ColumnDef :=
-  ⟨name, .opt .bool, c⟩
+@[reducible] def nullBool (name : String) (c : ColumnConstraint := .none)
+    (references : Option ForeignKey := none) : ColumnDef :=
+  ⟨name, .opt .bool, c, references⟩
 
 end ColumnDef
 

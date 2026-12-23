@@ -87,6 +87,12 @@ inductive Kw where
   | drop
   | bigint
   | boolean
+  | references
+  | cascade
+  | restrict
+  | index
+  | rename
+  | to
   deriving DecidableEq, Repr, Inhabited
 
 def Kw.render : Kw → String
@@ -146,6 +152,12 @@ def Kw.render : Kw → String
   | .drop => "DROP"
   | .bigint => "BIGINT"
   | .boolean => "BOOLEAN"
+  | .references => "REFERENCES"
+  | .cascade => "CASCADE"
+  | .restrict => "RESTRICT"
+  | .index => "INDEX"
+  | .rename => "RENAME"
+  | .to => "TO"
 
 def Kw.parse? (s : String) : Option Kw :=
   match s.toList with
@@ -170,6 +182,7 @@ def Kw.parse? (s : String) : Option Kw :=
     | ['O', 'A', 'L', 'E', 'S', 'C', 'E'] => some .coalesce
     | ['O', 'U', 'N', 'T'] => some .count
     | ['O', 'L', 'U', 'M', 'N'] => some .column
+    | ['A', 'S', 'C', 'A', 'D', 'E'] => some .cascade
     | _ => none
   | 'D' :: rest =>
     match rest with
@@ -195,6 +208,7 @@ def Kw.parse? (s : String) : Option Kw :=
     | ['N', 'T', 'E', 'G', 'E', 'R'] => some .integer
     | ['S'] => some .is
     | ['N'] => some .in
+    | ['N', 'D', 'E', 'X'] => some .index
     | _ => none
   | 'J' :: ['O', 'I', 'N'] => some .join
   | 'K' :: ['E', 'Y'] => some .key
@@ -223,7 +237,13 @@ def Kw.parse? (s : String) : Option Kw :=
     | ['R'] => some .or
     | _ => none
   | 'P' :: ['R', 'I', 'M', 'A', 'R', 'Y'] => some .primary
-  | 'R' :: ['E', 'T', 'U', 'R', 'N', 'I', 'N', 'G'] => some .returning
+  | 'R' :: rest =>
+    match rest with
+    | ['E', 'T', 'U', 'R', 'N', 'I', 'N', 'G'] => some .returning
+    | ['E', 'F', 'E', 'R', 'E', 'N', 'C', 'E', 'S'] => some .references
+    | ['E', 'S', 'T', 'R', 'I', 'C', 'T'] => some .restrict
+    | ['E', 'N', 'A', 'M', 'E'] => some .rename
+    | _ => none
   | 'S' :: rest =>
     match rest with
     | ['E', 'L', 'E', 'C', 'T'] => some .select
@@ -236,6 +256,7 @@ def Kw.parse? (s : String) : Option Kw :=
     | ['A', 'B', 'L', 'E'] => some .table
     | ['E', 'X', 'T'] => some .text
     | ['R', 'U', 'E'] => some .true
+    | ['O'] => some .to
     | _ => none
   | 'U' :: rest =>
     match rest with

@@ -296,6 +296,35 @@ def Dialect.parseTypeKw : Dialect → Kw → Option SqlPrim
   | .postgres, .boolean => some .bool
   | _, _ => none
 
+/-- Parse an optional `ON DELETE` action after a `REFERENCES` clause. -/
+def parseOnDelete : List SqlToken → Option (Option FkAction × List SqlToken)
+  | [] => some (none, [])
+  | tok :: rest =>
+    if tok == .lex (.kw .on) then
+      match rest with
+      | .lex (.kw .delete) :: .lex (.kw .cascade) :: rem => some (some .cascade, rem)
+      | .lex (.kw .delete) :: .lex (.kw .set) :: .lex (.kw .null) :: rem => some (some .setNull, rem)
+      | .lex (.kw .delete) :: .lex (.kw .restrict) :: rem => some (some .restrict, rem)
+      | _ => none
+    else
+      some (none, tok :: rest)
+
+/-- Parse an optional column-level `REFERENCES` clause. -/
+def parseReferences : List SqlToken → Option (Option ForeignKey × List SqlToken)
+  | [] => some (none, [])
+  | tok :: rest =>
+    if tok == .lex (.kw .references) then
+      match rest with
+      | .lex (.ident t) :: .lex (.sym .lparen) :: .lex (.ident c) :: .lex (.sym .rparen) :: rest1 =>
+        if validIdent t && validIdent c then
+          match parseOnDelete rest1 with
+          | some (action, rem) => some (some ⟨t, c, action⟩, rem)
+          | none => none
+        else none
+      | _ => none
+    else
+      some (none, tok :: rest)
+
 def parseColumnDefFor (d : Dialect) : List SqlToken → Option (ColumnDef × List SqlToken)
   | .lex (.ident name) :: .lex (.kw tyKw) :: rest =>
     if !validIdent name then none
@@ -326,7 +355,9 @@ def parseColumnDefFor (d : Dialect) : List SqlToken → Option (ColumnDef × Lis
               | [] => (true, [t1])
             else (true, t1 :: r1)
           | [] => (true, [])
-        some (⟨name, ⟨prim, nullable⟩, constr⟩, rest2)
+        match parseReferences rest2 with
+        | some (fk, rest3) => some (⟨name, ⟨prim, nullable⟩, constr, fk⟩, rest3)
+        | none => none
   | _ => none
 
 /-- SQLite specialization of `parseColumnDefFor`. -/
@@ -365,6 +396,53 @@ def parseLimitClauseAux : List SqlToken → Option LimitOffset × List SqlToken
   | .lex (.kw .limit) :: .lex (.nat lim) :: r =>
     (some (LimitOffset.mk lim none), r)
   | r => (none, r)
+
+def parseQcolListAux : Nat → List SqlToken → Option (List (String × String) × List SqlToken)
+  | 0, _ => none
+  | fuel + 1, .lex (.qcol a c) :: rest =>
+    if !(validIdent a && validIdent c) then none
+    else
+      match rest with
+      | tok :: rest' =>
+        if tok == .lex (.sym .comma) then
+          match parseQcolListAux fuel rest' with
+          | some (cs, rem) => some ((a, c) :: cs, rem)
+          | none => none
+        else
+          some ([(a, c)], tok :: rest')
+      | [] => some ([(a, c)], [])
+  | _ + 1, _ => none
+
+/-- Independent parser for `INSERT INTO target (cols) SELECT source.cols FROM source`, returning
+`(source, target, cols)`. The selected columns must equal the inserted columns in order. -/
+def parseCopyRows (toks : List SqlToken) : Option (String × String × List String) :=
+  let fuel := toks.length + 1
+  match toks with
+  | .lex (.kw .insert) :: .lex (.kw .into) :: .lex (.ident target) :: .lex (.sym .lparen) :: rest =>
+    match parseIdentListAux fuel rest with
+    | some (cols, .lex (.sym .rparen) :: .lex (.kw .select) :: rest1) =>
+      match parseQcolListAux fuel rest1 with
+      | some (sel, [.lex (.kw .from), .lex (.ident source)]) =>
+        if validIdent target && validIdent source && sel == cols.map (fun c => (source, c)) then
+          some (source, target, cols)
+        else none
+      | _ => none
+    | _ => none
+  | _ => none
+
+/-- Parse `CREATE [UNIQUE] INDEX` after the `INDEX` keyword. -/
+def parseCreateIndexAux (fuel : Nat) (unique : Bool) (toks : List SqlToken) : Option RawStmt :=
+  let (ine, rest) := match toks with
+    | .lex (.kw .if) :: .lex (.kw .not) :: .lex (.kw .exists) :: r => (true, r)
+    | r => (false, r)
+  match rest with
+  | .lex (.ident i) :: .lex (.kw .on) :: .lex (.ident t) :: .lex (.sym .lparen) :: rest1 =>
+    if !(validIdent i && validIdent t) then none
+    else
+      match parseIdentListAux fuel rest1 with
+      | some (cols, [.lex (.sym .rparen)]) => some (.createIndex ⟨i, t, cols, unique, ine⟩)
+      | _ => none
+  | _ => none
 
 /-- Independent SQL token-stream parser recovering `RawStmt` from tokens emitted for dialect `d`. -/
 def parseStmtFor (d : Dialect) (toks : List SqlToken) : Option RawStmt :=
@@ -444,6 +522,13 @@ def parseStmtFor (d : Dialect) (toks : List SqlToken) : Option RawStmt :=
           if suffix = d.tableSuffix then some (.createTable ⟨t, ine, cols⟩) else none
         | _ => none
     | _ => none
+  | .lex (.kw .create) :: .lex (.kw .unique) :: .lex (.kw .index) :: rest =>
+    parseCreateIndexAux fuel true rest
+  | .lex (.kw .create) :: .lex (.kw .index) :: rest => parseCreateIndexAux fuel false rest
+  | [.lex (.kw .drop), .lex (.kw .index), .lex (.ident i)] =>
+    if validIdent i then some (.dropIndex ⟨i, false⟩) else none
+  | [.lex (.kw .drop), .lex (.kw .index), .lex (.kw .if), .lex (.kw .exists), .lex (.ident i)] =>
+    if validIdent i then some (.dropIndex ⟨i, true⟩) else none
   | _ => none
 
 /-- Independent parser for SQLite token streams. -/
@@ -463,7 +548,7 @@ def ColumnDef.ddlNormFor : Dialect → ColumnDef → ColumnDef
   | .postgres, c => c
 
 /-- Normalize `CREATE TABLE` column types to the types denoted by the emitted DDL.
-Identity on all `SELECT`, `INSERT`, `UPDATE`, and `DELETE` statements. -/
+Identity on all other statements. -/
 def RawStmt.ddlNormFor (d : Dialect) : RawStmt → RawStmt
   | .createTable q => .createTable { q with columns := q.columns.map (ColumnDef.ddlNormFor d) }
   | stmt => stmt
@@ -881,6 +966,50 @@ private theorem parseIdentListAux_emit (cs : List String) (rest : List SqlToken)
         simp only [emitIdentList, List.cons_append, parseIdentListAux, hv.1, Bool.not_true,
           Bool.false_eq_true, beq_self_eq_true, ↓reduceIte, ih f (by simp) hv.2 hlt]
 
+private theorem parseQcolListAux_emit (a : String) (cs : List String) (rest : List SqlToken)
+    (fuel : Nat) (hne : cs ≠ [])
+    (ha : validIdent a = true) (hv : cs.all validIdent = true)
+    (hnext : rest.head? ≠ some (.lex (.sym .comma)))
+    (hfuel : (emitQcolList a cs).length + 1 ≤ fuel) :
+    parseQcolListAux fuel (emitQcolList a cs ++ rest) = some (cs.map (fun c => (a, c)), rest) := by
+  induction cs generalizing fuel with
+  | nil => exact absurd rfl hne
+  | cons c tail ih =>
+    cases fuel with
+    | zero => omega
+    | succ f =>
+      simp only [List.all_cons, Bool.and_eq_true] at hv
+      cases tail with
+      | nil =>
+        cases rest with
+        | nil => simp [emitQcolList, parseQcolListAux, ha, hv.1]
+        | cons r rs =>
+          have hnc : (r == .lex (.sym .comma)) = false := beq_false_of_ne (fun h => hnext (by simp [h]))
+          simp [emitQcolList, parseQcolListAux, ha, hv.1, hnc]
+      | cons c2 cs2 =>
+        have hlt : (emitQcolList a (c2 :: cs2)).length + 1 ≤ f := by
+          simp only [emitQcolList, List.length_cons] at hfuel
+          omega
+        simp only [emitQcolList, List.cons_append, parseQcolListAux, ha, hv.1, Bool.and_self,
+          Bool.not_true, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true, ih f (by simp) hv.2 hlt,
+          List.map_cons]
+
+/-- Parse-back round-trip for the row copy statement of a table rebuild. -/
+theorem parseCopyRows_emitCopyRows (source target : String) (cols : List String)
+    (hs : validIdent source = true) (ht : validIdent target = true)
+    (hne : cols.isEmpty = false) (hv : cols.all validIdent = true) :
+    parseCopyRows (emitCopyRows source target cols) = some (source, target, cols) := by
+  have hne' : cols ≠ [] := by
+    intro h
+    simp [h] at hne
+  simp only [emitCopyRows, List.append_assoc, List.cons_append, List.nil_append, parseCopyRows]
+  rw [parseIdentListAux_emit cols _ _ hne' hv (by simp)
+    (by simp only [List.length_append, List.length_cons]; omega)]
+  dsimp only
+  rw [parseQcolListAux_emit source cols _ _ hne' hs hv (by simp)
+    (by simp only [List.length_append, List.length_cons]; omega)]
+  simp only [hs, ht, beq_self_eq_true, Bool.and_self, ↓reduceIte]
+
 private theorem parseExprListAux_emit (es : List RawExpr) (rest : List SqlToken) (fuel : Nat)
     (hne : es ≠ [])
     (hv : es.all validRawExpr = true)
@@ -1056,36 +1185,83 @@ private theorem parseConflictAux_emit (c : Option RawConflict) (rest : List SqlT
       rw [parseIdentListAux_emit cols (.lex (.sym .rparen) :: .lex (.kw .do) :: .lex (.kw .update) :: .lex (.kw .set) :: (emitAssignList sets ++ rest)) fuel hneC hv.1.1.2 (by simp) hlc]
       simp only [parseAssignListAux_emit sets rest fuel hneS hv.2 hnextComma hls]
 
+private theorem parseReferences_emit (fk : Option ForeignKey) (rest : List SqlToken)
+    (hv : fk.all (fun f => validIdent f.table && validIdent f.column) = true)
+    (href : rest.head? ≠ some (.lex (.kw .references)))
+    (hon : rest.head? ≠ some (.lex (.kw .on))) :
+    parseReferences (emitReferences fk ++ rest) = some (fk, rest) := by
+  have hone : parseOnDelete rest = some (none, rest) := by
+    cases rest with
+    | nil => rfl
+    | cons r rs =>
+      have hno : (r == .lex (.kw .on)) = false := beq_false_of_ne (fun h => hon (by simp [h]))
+      simp [parseOnDelete, hno]
+  match fk with
+  | none =>
+    cases rest with
+    | nil => rfl
+    | cons r rs =>
+      have hno : (r == .lex (.kw .references)) = false :=
+        beq_false_of_ne (fun h => href (by simp [h]))
+      simp [emitReferences, parseReferences, hno]
+  | some ⟨t, c, none⟩ =>
+    simp only [Option.all_some] at hv
+    simp only [emitReferences, emitOnDelete, List.cons_append, List.nil_append,
+      parseReferences, beq_self_eq_true, ↓reduceIte, hv, hone]
+  | some ⟨t, c, some a⟩ =>
+    simp only [Option.all_some] at hv
+    cases a <;>
+      simp only [emitReferences, emitOnDelete, List.cons_append, List.nil_append,
+        parseReferences, parseOnDelete, beq_self_eq_true, ↓reduceIte, hv]
+
+private theorem emitReferences_head (fk : Option ForeignKey) (rest : List SqlToken) (kw : Kw)
+    (hkw : kw ≠ .references) (hnext : rest.head? ≠ some (.lex (.kw kw))) :
+    (emitReferences fk ++ rest).head? ≠ some (.lex (.kw kw)) := by
+  cases fk with
+  | none => exact hnext
+  | some _ => simpa [emitReferences] using Ne.symm hkw
+
+/-- Keywords that could continue a column definition do not follow it. -/
+def noColumnSuffix (rest : List SqlToken) : Prop :=
+  rest.head? ≠ some (.lex (.kw .primary)) ∧
+  rest.head? ≠ some (.lex (.kw .unique)) ∧
+  rest.head? ≠ some (.lex (.kw .not)) ∧
+  rest.head? ≠ some (.lex (.kw .references)) ∧
+  rest.head? ≠ some (.lex (.kw .on))
+
 theorem parseColumnDefFor_emit (d : Dialect) (c : ColumnDef) (rest : List SqlToken)
-    (hv : validIdent c.name = true)
-    (hnext : rest.head? ≠ some (.lex (.kw .primary)) ∧
-             rest.head? ≠ some (.lex (.kw .unique)) ∧
-             rest.head? ≠ some (.lex (.kw .not))) :
+    (hv : validColumnDef c = true) (hnext : noColumnSuffix rest) :
     parseColumnDefFor d (emitColumnDefFor d c ++ rest) = some (c.ddlNormFor d, rest) := by
+  rcases hnext with ⟨hprim, huniq, hnot, href, hon⟩
   cases c with
-  | mk nm st ct =>
+  | mk nm st ct fk =>
     cases st with
     | mk pr nb =>
-      cases rest with
+      simp only [validColumnDef, validReferences, Bool.and_eq_true] at hv
+      have hfk := parseReferences_emit fk rest hv.2 href hon
+      have hp := emitReferences_head fk rest .primary (by decide) hprim
+      have hu := emitReferences_head fk rest .unique (by decide) huniq
+      have hn := emitReferences_head fk rest .not (by decide) hnot
+      simp only [emitColumnDefFor, List.append_assoc]
+      generalize emitReferences fk ++ rest = suffix at hfk hp hu hn
+      cases suffix with
       | nil =>
         cases d <;> cases pr <;> cases ct <;> cases nb <;>
-          simp [emitColumnDefFor, parseColumnDefFor, Dialect.typeKw, Dialect.parseTypeKw,
-            ColumnDef.ddlNormFor, ColumnDef.sqliteDdlNorm, hv]
+          simp [parseColumnDefFor, Dialect.typeKw, Dialect.parseTypeKw,
+            ColumnDef.ddlNormFor, ColumnDef.sqliteDdlNorm, hv.1, hfk]
       | cons r rs =>
-        have h1 : (r == .lex (.kw .primary)) = false := beq_false_of_ne (fun h => hnext.1 (by simp [h]))
-        have h2 : (r == .lex (.kw .unique)) = false := beq_false_of_ne (fun h => hnext.2.1 (by simp [h]))
-        have h3 : (r == .lex (.kw .not)) = false := beq_false_of_ne (fun h => hnext.2.2 (by simp [h]))
+        have h1 : (r == .lex (.kw .primary)) = false := beq_false_of_ne (fun h => hp (by simp [h]))
+        have h2 : (r == .lex (.kw .unique)) = false := beq_false_of_ne (fun h => hu (by simp [h]))
+        have h3 : (r == .lex (.kw .not)) = false := beq_false_of_ne (fun h => hn (by simp [h]))
         cases d <;> cases pr <;> cases ct <;> cases nb <;>
-          simp [emitColumnDefFor, parseColumnDefFor, Dialect.typeKw, Dialect.parseTypeKw,
-            ColumnDef.ddlNormFor, ColumnDef.sqliteDdlNorm, hv, h1, h2, h3]
+          simp [parseColumnDefFor, Dialect.typeKw, Dialect.parseTypeKw,
+            ColumnDef.ddlNormFor, ColumnDef.sqliteDdlNorm, hv.1, h1, h2, h3, hfk]
 
 private theorem parseColumnDefListAux_emit (d : Dialect) (cs : List ColumnDef) (rest : List SqlToken) (fuel : Nat)
     (hne : cs ≠ [])
-    (hv : cs.all (fun c => validIdent c.name) = true)
-    (hnext : rest.head? ≠ some (.lex (.sym .comma)) ∧
-             rest.head? ≠ some (.lex (.kw .primary)) ∧
-             rest.head? ≠ some (.lex (.kw .unique)) ∧
-             rest.head? ≠ some (.lex (.kw .not)))
+    (hv : cs.all validColumnDef = true)
+    (hcomma : rest.head? ≠ some (.lex (.sym .comma)))
+    (hnext : noColumnSuffix rest)
     (hfuel : (emitColumnDefListFor d cs).length + 1 ≤ fuel) :
     parseColumnDefListAux d fuel (emitColumnDefListFor d cs ++ rest) =
       some (cs.map (ColumnDef.ddlNormFor d), rest) := by
@@ -1099,11 +1275,11 @@ private theorem parseColumnDefListAux_emit (d : Dialect) (cs : List ColumnDef) (
       cases tail with
       | nil =>
         simp only [emitColumnDefListFor, parseColumnDefListAux, List.map_cons, List.map_nil]
-        rw [parseColumnDefFor_emit d c rest hv.1 ⟨hnext.2.1, hnext.2.2.1, hnext.2.2.2⟩]
+        rw [parseColumnDefFor_emit d c rest hv.1 hnext]
         cases rest with
         | nil => rfl
         | cons r rs =>
-          have hnc : (r == .lex (.sym .comma)) = false := beq_false_of_ne (fun h => hnext.1 (by simp [h]))
+          have hnc : (r == .lex (.sym .comma)) = false := beq_false_of_ne (fun h => hcomma (by simp [h]))
           simp [hnc]
       | cons c2 cs2 =>
         have hlt : (emitColumnDefListFor d (c2 :: cs2)).length + 1 ≤ f := by
@@ -1115,7 +1291,7 @@ private theorem parseColumnDefListAux_emit (d : Dialect) (cs : List ColumnDef) (
         simp only [emitColumnDefListFor, List.append_assoc, List.cons_append, List.nil_append,
           parseColumnDefListAux, List.map_cons]
         rw [parseColumnDefFor_emit d c (.lex (.sym .comma) :: (emitColumnDefListFor d (c2 :: cs2) ++ rest)) hv.1
-          ⟨by simp, by simp, by simp⟩]
+          (by simp [noColumnSuffix])]
         simp only [beq_self_eq_true, ↓reduceIte, ih f (by simp) hv.2 hlt]
         rfl
 
@@ -1315,16 +1491,34 @@ theorem parseStmtFor_emitStmtFor (d : Dialect) (stmt : RawStmt) (hv : validRawSt
       simp only [Bool.false_eq_true, ↓reduceIte, List.append_assoc, List.cons_append, List.nil_append,
         hvt, Bool.not_true]
       rw [parseColumnDefListAux_emit d q.columns (.lex (.sym .rparen) :: d.tableSuffix) _ hneC' hallC
-        ⟨by simp, by simp, by simp, by simp⟩
+        (by simp) (by simp [noColumnSuffix])
         (by simp only [List.length_append, List.length_cons]; omega)]
       simp only [↓reduceIte]
     | true =>
       simp only [↓reduceIte, List.append_assoc, List.cons_append, List.nil_append,
         hvt, Bool.not_true, Bool.false_eq_true]
       rw [parseColumnDefListAux_emit d q.columns (.lex (.sym .rparen) :: d.tableSuffix) _ hneC' hallC
-        ⟨by simp, by simp, by simp, by simp⟩
+        (by simp) (by simp [noColumnSuffix])
         (by simp only [List.length_append, List.length_cons]; omega)]
       simp only [↓reduceIte]
+  | createIndex q =>
+    simp only [validRawStmt, validRawCreateIndex, Bool.and_eq_true, Bool.not_eq_true'] at hv
+    rcases hv with ⟨⟨⟨⟨hvi, hvt⟩, hneC⟩, hallC⟩, _⟩
+    have hneC' : q.columns ≠ [] := by
+      cases hc : q.columns with
+      | nil => rw [hc] at hneC; simp at hneC
+      | cons _ _ => simp
+    rcases q with ⟨i, t, cols, uniq, ine⟩
+    cases uniq <;> cases ine <;>
+      (simp only [emitStmtFor, emitCreateIndex, parseStmtFor, parseCreateIndexAux, RawStmt.ddlNormFor,
+        Bool.false_eq_true, ↓reduceIte, List.cons_append, List.nil_append,
+        hvi, hvt, Bool.and_self, Bool.not_true]
+       rw [parseIdentListAux_emit cols [.lex (.sym .rparen)] _ hneC' hallC (by simp)
+        (by simp only [List.length_append, List.length_cons]; omega)])
+  | dropIndex q =>
+    simp only [validRawStmt, validRawDropIndex] at hv
+    rcases q with ⟨i, ie⟩
+    cases ie <;> simp [emitStmtFor, emitDropIndex, parseStmtFor, RawStmt.ddlNormFor, hv]
 
 /-- SQLite specialization of `parseStmtFor_emitStmtFor`. -/
 theorem parseStmt_emitStmt (stmt : RawStmt) (hv : validRawStmt stmt = true) :

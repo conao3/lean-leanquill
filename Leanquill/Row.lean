@@ -163,7 +163,7 @@ theorem decodeRow_rejects_null_notNull (c : ColumnDef) (cs : Schema) (vs : List 
     (hnn : c.sqlType.nullable = false) :
     decodeRow (c :: cs) (.null :: vs) = .error (.unexpectedNull c.name) := by
   cases c with
-  | mk nm st ct =>
+  | mk nm st ct fk =>
     cases st with
     | mk p nb =>
       simp only at hnn

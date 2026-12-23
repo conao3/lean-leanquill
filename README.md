@@ -25,7 +25,7 @@
   <a href="https://sample.conao3.com/leanquill/">Live demo</a>
 </p>
 
-Hand-written SQL strings drift from table definitions: misspelled column names silently turn into string literals under SQLite's double-quote quirk, `LEFT JOIN` columns produce unexpected `NULL` values at runtime, and parameter slots fall out of sync with bound values. `leanquill` checks table schemas, column types (`Int64`, `String`, `Bool`), nullability, and `LEFT JOIN` null lifting at compile time. It compiles queries to parameterized SQL with Lean 4 proofs over SQL emission, parameter binding, row encoding/decoding, and schema migration planning, then executes them against SQLite `STRICT` tables through [leansqlite](https://github.com/leanprover/leansqlite). The same compiler and proofs cover a PostgreSQL dialect, which is compile-only: `leanquill` has no PostgreSQL driver.
+Hand-written SQL strings drift from table definitions: misspelled column names silently turn into string literals under SQLite's double-quote quirk, `LEFT JOIN` columns produce unexpected `NULL` values at runtime, and parameter slots fall out of sync with bound values. `leanquill` checks table schemas, column types (`Int64`, `String`, `Bool`), nullability, and `LEFT JOIN` null lifting at compile time. It compiles queries to parameterized SQL with Lean 4 proofs over SQL emission, parameter binding, row encoding/decoding, and schema migration planning, then executes them against SQLite `STRICT` tables through [leansqlite](https://github.com/leanprover/leansqlite). The same compiler and proofs cover a PostgreSQL dialect, which `leanquill` compiles but does not execute, because it has no PostgreSQL driver. `make check` runs the compiled PostgreSQL statements against a temporary PostgreSQL server.
 
 An interactive browser demo compiling typed SQL queries with `leanquill` is maintained in [conao3/sample](https://github.com/conao3/sample) and served at https://sample.conao3.com/leanquill/.
 
@@ -84,9 +84,20 @@ rows:   [{ name := "Sencha", count := 1, total := some 20 }]
 -- 8. Schema migration (ADD COLUMN, then an idempotent re-run)
 sql:    ALTER TABLE "items" ADD COLUMN "origin" TEXT
 applied: 1, re-run: 0
--- 9. PostgreSQL dialect (compile only)
+-- 9. Foreign key
+sql:    CREATE TABLE IF NOT EXISTS "notes" ("id" INTEGER PRIMARY KEY NOT NULL, "item_id" INTEGER NOT NULL REFERENCES "items" ("id") ON DELETE CASCADE, "body" TEXT) STRICT
+note for a missing item rejected: true
+-- 10. CREATE INDEX (columns checked against the schema)
+sql:    CREATE INDEX "notes_by_item" ON "notes" ("item_id")
+-- 11. Table rebuild that copies every row (reorder columns, add UNIQUE)
+sql:    CREATE TABLE "leanquill_rebuild_items" ("id" INTEGER PRIMARY KEY NOT NULL, "name" TEXT UNIQUE NOT NULL, "sku" TEXT UNIQUE NOT NULL, "quantity" INTEGER NOT NULL, "origin" TEXT) STRICT
+sql:    INSERT INTO "leanquill_rebuild_items" ("id", "name", "sku", "quantity", "origin") SELECT "items"."id", "items"."name", "items"."sku", "items"."quantity", "items"."origin" FROM "items"
+sql:    DROP TABLE "items"
+sql:    ALTER TABLE "leanquill_rebuild_items" RENAME TO "items"
+destructive: false, items: 2 -> 2, notes: 1
+-- 12. PostgreSQL dialect (compile only)
 sql:    CREATE TABLE IF NOT EXISTS "items" ("id" BIGINT PRIMARY KEY NOT NULL, "sku" TEXT UNIQUE NOT NULL, "name" TEXT NOT NULL, "quantity" BIGINT NOT NULL)
--- 10. PostgreSQL placeholders
+-- 13. PostgreSQL placeholders
 sql:    SELECT "items"."name" AS "name", COUNT(*) AS "n", SUM("items"."quantity") AS "total" FROM "items" AS "items" GROUP BY "items"."name" HAVING (SUM("items"."quantity") >= $1)
 params: [{ sqlType := { prim := Leanquill.SqlPrim.int, nullable := false }, value := Leanquill.SqlValue.int 10 }]
 ```
@@ -99,7 +110,7 @@ Use Lean `v4.35.0`. Add `leanquill` to `lakefile.toml` and run `lake update`:
 [[require]]
 name = "leanquill"
 git = "https://github.com/conao3/lean-leanquill"
-rev = "v0.2.0"
+rev = "v0.3.0"
 ```
 
 The package exports 2 `lean_lib` targets:
@@ -128,6 +139,14 @@ abbrev itemsSchema : Schema :=
 
 def items : Table "items" itemsSchema := {}
 
+abbrev notesSchema : Schema :=
+  [ .int "id" .primaryKey
+  , .int "item_id" (references := some { table := "items", column := "id", onDelete := some .cascade })
+  , .nullText "body"
+  ]
+
+def notes : Table "notes" notesSchema := {}
+
 structure Item where
   id : Int64
   sku : String
@@ -139,7 +158,10 @@ quill_row Item for (Schema.stripConstraints itemsSchema) := id sku name quantity
 
 def runExample : IO Item := do
   let db ← Database.openMemory
+  db.enableForeignKeys
   db.createTable (createTable items (ifNotExists := true))
+  db.createTable (createTable notes (ifNotExists := true))
+  db.createIndex (createIndex notes "notes_by_item" ["item_id"] (ifNotExists := true))
   let inserted : Item ← db.insertReturningOneAs
     (insertInto items
       |>.col "sku" "TEA-01"
@@ -165,6 +187,12 @@ def runExample : IO Item := do
 
 `quill_row` generates `FromRow` and `ToRow` instances for a structure together with a `LawfulRow` proof that they invert each other. List every field in column order: fields map to columns by position, so names may differ, and swapping two fields of the same type is not detected.
 
+### Foreign keys and indexes
+
+- `references := some { table, column, onDelete }` on a column emits `REFERENCES "table" ("column")`, with `ON DELETE CASCADE`, `SET NULL`, or `RESTRICT` when `onDelete` is set. The names must be valid identifiers, but `leanquill` does not check that the referenced table exists or that the referenced column is a `PRIMARY KEY` or `UNIQUE` column.
+- SQLite ignores foreign keys unless each connection turns them on. Call `db.enableForeignKeys` after opening the database and outside a transaction.
+- `createIndex table "name" ["column", ...]` accepts only distinct columns declared in the table's schema; anything else does not type-check. Pass `(unique := true)` or `(ifNotExists := true)` for the other forms. `dropIndex "name"` removes an index.
+
 ### Aggregates
 
 `groupBy`, `having`, `orderByAgg`, and `selectAgg` build aggregate queries over `AggExpr`, which adds `COUNT(*)`, `COUNT`, `SUM`, `MIN`, and `MAX` to the scalar `Expr`:
@@ -176,7 +204,7 @@ def runExample : IO Item := do
 
 ## Proved compiler guarantees
 
-`Leanquill` uses a 2-layer compiler: the typed frontend (`Expr`, `AggExpr`, `SelectBuilder`, `InsertBuilder`, `UpdateBuilder`, `DeleteQuery`, `CreateTableQuery`) lowers to a first-order unindexed AST (`RawStmt`), which compiles through `emitStmtFor`, `assignSlots`, and `renderPiecesWith` into `CompiledSql`. Each function takes a `Dialect`, and names without the suffix (`emitStmt`, `renderPieces`, `compileRaw`) are the SQLite specializations.
+`Leanquill` uses a 2-layer compiler: the typed frontend (`Expr`, `AggExpr`, `SelectBuilder`, `InsertBuilder`, `UpdateBuilder`, `DeleteQuery`, `CreateTableQuery`, `CreateIndexQuery`, `DropIndexQuery`) lowers to a first-order unindexed AST (`RawStmt`), which compiles through `emitStmtFor`, `assignSlots`, and `renderPiecesWith` into `CompiledSql`. Each function takes a `Dialect`, and names without the suffix (`emitStmt`, `renderPieces`, `compileRaw`) are the SQLite specializations.
 
 The pure core proves the following universal theorems over all valid inputs:
 
@@ -185,7 +213,7 @@ The pure core proves the following universal theorems over all valid inputs:
 | `lexPiecesWith_renderPiecesWith` | In both dialects, an independent SQL lexer recovers the exact `SqlPiece` list from `renderPiecesWith`, ruling out token merging (`?1` + `0`) and identifier delimiter escapes. |
 | `renderPiecesWith_no_nul` | Rendered SQL from valid pieces never contains a NUL byte (`\x00`). |
 | `unquoteIdent_quoteIdent` | Double-quoted SQL identifier escaping round-trips for every string; `quoteIdent_injective` follows directly. |
-| `parseStmtFor_emitStmtFor` | In both dialects, an independent recursive-descent parser accepting only table-qualified `"alias"."col"` references in expressions recovers every valid `RawStmt` from `emitStmtFor`, including `GROUP BY`, `HAVING`, and aggregates. SQLite `CREATE TABLE` `Bool` columns are normalized to `INTEGER`. |
+| `parseStmtFor_emitStmtFor` | In both dialects, an independent recursive-descent parser accepting only table-qualified `"alias"."col"` references in expressions recovers every valid `RawStmt` from `emitStmtFor`, including `GROUP BY`, `HAVING`, aggregates, `REFERENCES`, `CREATE INDEX`, and `DROP INDEX`. SQLite `CREATE TABLE` `Bool` columns are normalized to `INTEGER`. |
 | `compileRawFor_erase_sql` | Replacing every bound parameter value with a fixed sentinel leaves the emitted SQL text unchanged, justifying statement caching keyed by `sql`. |
 | `assignSlots_slots_numbered` | Parameter placeholders are numbered contiguously from 1 to N with no gaps (preventing SQLite's silent `NULL` binding on skipped slot numbers). |
 | `compileRawFor_params` | Emitted `params` match `collectStmtParams` in exact left-to-right SQL order. |
@@ -194,19 +222,22 @@ The pure core proves the following universal theorems over all valid inputs:
 | `selectQuery_check_ok` | Every typed `SelectQuery` passes the independent `checkRawSelect` checker with the exact output `Schema`, including aggregate result types and `GROUP BY` coverage. |
 | `applyMigrationPlan_planTableMigration` | Applying a planned migration to the current table schema yields exactly the target schema. |
 | `planTableMigration_self_empty` | Planning between equal schemas returns no operations. |
-| `planTableMigration_nondestructive_iff` | A plan keeps all stored data if and only if the target extends the current schema with unconstrained columns. |
-| `destructive_ops_flagged` | `isDestructiveMigration` is true exactly for plans containing `DROP COLUMN` or a table rebuild. |
-| `parseMigrationOpFor_emitMigrationOpFor` | In both dialects, an independent parser recovers every valid migration operation from its emitted DDL. |
+| `planTableMigration_nondestructive_iff` | A plan is not flagged as destructive if and only if the target extends the current schema with columns that `ADD COLUMN` accepts, or every current column can be copied and every new column accepts `NULL`. |
+| `planTableMigration_rebuild_preserves_data` | A planned rebuild reports exactly the columns it does not copy. In the row model `rebuildRow`, every rebuilt row satisfies the target's types and `NOT NULL` constraints, and every column not reported as lost keeps its value. |
+| `destructive_ops_flagged` | `isDestructiveMigration` is true exactly for plans containing `DROP COLUMN`, a table recreated empty, or a rebuild that loses a column. |
+| `parseMigrationOpFor_emitMigrationOpFor` | In both dialects, an independent parser recovers every valid migration operation from its emitted statements, including all 4 statements of a rebuild. The list of lost columns is not part of the SQL and is not recovered. |
 
 ### Trusted computing base
 
-These components sit outside the Lean proofs and are covered by integration tests in [TestMain.lean](TestMain.lean):
+These components sit outside the Lean proofs. The SQLite parts are covered by integration tests in [TestMain.lean](TestMain.lean), and the PostgreSQL part by [scripts/check_postgres.sh](scripts/check_postgres.sh):
 
 - SQLite 3.51.1's SQL parser, query executor, and `STRICT` table enforcement bundled in `leanprover/leansqlite`.
-- The model of SQLite `ALTER TABLE` behavior in `applyMigrationOp` (which columns can be added or dropped in place).
+- PostgreSQL's parser and executor.
+- The model of SQLite `ALTER TABLE` behavior in `applyMigrationOp` (which columns can be added or dropped in place) and the model of the row copy in `rebuildRow`.
+- The `migrateTable` steps around a rebuild: suspending and checking foreign keys, and recreating indexes and triggers.
 - `SQLite.LowLevel` C FFI bindings (1-based parameter binding and 0-based column reads).
 - `LeanquillSqlite` runtime layer (rejecting NUL bytes in `TEXT` parameters, mapping `Bool` to `INTEGER` `0`/`1`, managing the prepared-statement cache, and executing `RawSql` escape hatches).
-- Agreement between the live SQLite schema and the declared Lean `Schema` (verified at startup with `Database.verifyTableSchema` via `PRAGMA table_info`).
+- Agreement between the live SQLite schema and the declared Lean `Schema` (verified at startup with `Database.verifyTableSchema`).
 
 ## SQLite driver
 
@@ -214,8 +245,9 @@ These components sit outside the Lean proofs and are covered by integration test
 
 - `Database` (`Std.Mutex`-protected connection) and `Session` (unlocked handle inside `withSession` and `transaction`) for safe sharing across concurrent tasks (such as HTTP handlers).
 - Prepared-statement cache keyed by compiled SQL text, reusing statements via `reset` and `clearBindings`.
-- Typed execution helpers for `INSERT ... RETURNING`, `ON CONFLICT (...) DO NOTHING`, `ON CONFLICT (...) DO UPDATE SET ...`, `UPDATE ... RETURNING`, `DELETE ... RETURNING`, and `CREATE TABLE ... STRICT`.
-- `Database.verifyTableSchema` to validate existing SQLite tables against `Table` definitions using `PRAGMA table_info`.
+- Typed execution helpers for `INSERT ... RETURNING`, `ON CONFLICT (...) DO NOTHING`, `ON CONFLICT (...) DO UPDATE SET ...`, `UPDATE ... RETURNING`, `DELETE ... RETURNING`, `CREATE TABLE ... STRICT`, `CREATE INDEX`, and `DROP INDEX`.
+- `Database.enableForeignKeys` to enforce declared foreign keys on the connection.
+- `Database.verifyTableSchema` to validate existing SQLite tables against `Table` definitions using `PRAGMA table_info` and `PRAGMA foreign_key_list`.
 - `Database.migrateTable` to bring a live table to its declared schema (see [Schema migrations](#schema-migrations)).
 - `RawSql` (`execRaw` / `queryRaw`) as an explicit escape hatch outside the compiler proof boundary for SQLite syntax not covered by the builder.
 
@@ -226,13 +258,23 @@ These components sit outside the Lean proofs and are covered by integration test
 | Change | Operation | Data |
 |---|---|---|
 | Table does not exist | `CREATE TABLE` | Nothing to lose |
-| New unconstrained columns at the end | `ADD COLUMN` | Kept. A `NOT NULL` column can only be added to an empty table |
-| Unconstrained column removed | `DROP COLUMN` | The column is lost |
-| Type, nullability, constraint, rename, or reorder | `DROP TABLE` and `CREATE TABLE` | Every row is lost |
+| New columns at the end, neither `PRIMARY KEY` nor `UNIQUE` | `ADD COLUMN` | Kept. A `NOT NULL` column can only be added to an empty table |
+| Column without constraints removed | `DROP COLUMN` | The column is lost |
+| Reorder, a constraint or foreign key added or removed, `NOT NULL` relaxed | Rebuild with rows | Kept |
+| Constrained column removed, or a column changed to an incompatible nullable column | Rebuild with rows | Those columns are lost |
+| No column can be copied, or a new or incompatible column is `NOT NULL` | `DROP TABLE` and `CREATE TABLE` | Every row is lost |
 
-`migrateTable` refuses the last two unless called with `allowDestructive := true`, and any failure rolls back the whole migration. A table rebuild does not copy rows: copy them yourself with `RawSql` when they matter.
+A rebuild creates a temporary table with the declared schema, copies the shared columns with `INSERT INTO ... SELECT`, drops the old table, and renames the temporary one. A renamed column counts as one column removed and one added.
 
-SQLite stores `Bool` as `INTEGER`, so a change between `Int64` and `Bool` is not detected. Live tables with other column types, composite primary keys, or multi-column `UNIQUE` constraints are reported as errors. Default values, foreign keys, `CHECK` constraints, and separately created indexes are not compared.
+`migrateTable` refuses every change that loses data unless called with `allowDestructive := true`. Any failure rolls back the whole migration, for example when existing rows violate a new `UNIQUE` constraint.
+
+When it replaces a table, `migrateTable` also handles what SQLite would otherwise lose:
+
+- Separately created indexes and triggers on the table are created again. An index on a column that is no longer declared stops the migration: drop the index first.
+- With foreign keys enforced, SQLite's `DROP TABLE` would apply `ON DELETE` actions to referencing tables. `migrateTable` suspends enforcement, checks for new violations, and turns enforcement back on. SQLite does not allow this inside a transaction, so replacing a referenced table with `Session.migrateTable` inside `Database.transaction` is an error.
+- A view on the table, or a trigger of another table that uses it, makes SQLite reject the rename. Drop it first and create it again afterwards.
+
+SQLite stores `Bool` as `INTEGER`, so a change between `Int64` and `Bool` is not detected. Live tables with other column types, composite keys, multi-column `UNIQUE` constraints, `ON UPDATE` actions, or `ON DELETE SET DEFAULT` are reported as errors. Default values, `CHECK` constraints, and separately created indexes are not compared, and a rebuild drops defaults and `CHECK` constraints because a `Schema` cannot declare them.
 
 ## SQL dialects
 
@@ -245,9 +287,14 @@ Every query type has `compileFor`, for example `query.compileFor .postgres`; `co
 | Table suffix | `STRICT` | none |
 | Maximum parameters | 32766 | 65535 |
 | Compiler proofs | Yes | Yes |
-| Execution and integration tests | Yes | No |
+| Emitted SQL tested on a live server | Yes | Yes, in `make check` |
+| Execution from Lean | Yes, `LeanquillSqlite` | No driver |
 
-The proofs cover the emitted text, not PostgreSQL's behavior. Known differences to handle yourself: `SUM` over `BIGINT` returns `NUMERIC`, `MIN` and `MAX` do not accept `BOOLEAN`, `LIKE` is case-sensitive, identifiers longer than 63 bytes are truncated, and `BIGINT PRIMARY KEY` does not generate values as SQLite's `INTEGER PRIMARY KEY` does.
+The proofs cover the emitted text, not PostgreSQL's behavior. [scripts/check_postgres.sh](scripts/check_postgres.sh) executes compiled statements on a temporary PostgreSQL server and compares the returned rows. It covers representative statements, not every query the builder can produce.
+
+For PostgreSQL migrations, call `planTableMigration` with the current and target schemas, compile each operation with `compileMigrationOpFor .postgres`, and run the statements in one transaction. PostgreSQL refuses to drop a table that other tables reference, and a rebuild does not recreate indexes, triggers, or privileges.
+
+Known differences to handle yourself: `SUM` over `BIGINT` returns `NUMERIC`, `MIN` and `MAX` do not accept `BOOLEAN`, `LIKE` is case-sensitive, identifiers longer than 63 bytes are truncated, and `BIGINT PRIMARY KEY` does not generate values as SQLite's `INTEGER PRIMARY KEY` does.
 
 ## Name
 
@@ -263,5 +310,5 @@ nix develop --command make audit
 nix build
 ```
 
-- `make check`: validates repository metadata, Lean toolchain alignment, `Leanquill` import isolation, Nix formatting (`treefmt --ci`), `leankeel` hygiene rules, unit and SQLite integration tests (`lake test`), axiom audit (`scripts/Audit.lean`), and the README consumer build (`scripts/check_readme.sh`).
+- `make check`: validates repository metadata, Lean toolchain alignment, `Leanquill` import isolation, Nix formatting (`treefmt --ci`), `leankeel` hygiene rules, unit and SQLite integration tests (`lake test`), live PostgreSQL checks (`scripts/check_postgres.sh`), axiom audit (`scripts/Audit.lean`), and the README consumer build (`scripts/check_readme.sh`).
 - `make audit`: runs the `leanassay` mutation audit (`audit/`) against the core compiler, row codec, and migration planner functions.

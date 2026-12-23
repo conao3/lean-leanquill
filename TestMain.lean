@@ -591,17 +591,42 @@ private def testMigrationPlanner : IO Unit := do
   expect (plan itemsSchema itemsAdded ==
     [.addColumn "items" (.nullText "origin"), .addColumn "items" (.nullBool "organic")]) "ADD COLUMN plan"
   expect (plan itemsAdded itemsDropped == [.dropColumn "items" "quantity"]) "DROP COLUMN plan"
-  -- Changes SQLite cannot make in place: type change, reorder, UNIQUE addition or removal, PK drop
-  let rebuilds : List (Schema × Schema) :=
-    [ (itemsDropped, itemsRetyped)
-    , ([.int "a", .int "b"], [.int "b", .int "a"])
-    , ([.int "a"], [.int "a", .text "u" .unique])
-    , ([.int "a", .text "u" .unique], [.int "a"])
-    , ([.int "id" .primaryKey, .int "a"], [.int "a"])
-    , ([.int "a"], [.int "b"]) ]
-  for (a, b) in rebuilds do
-    expect (plan a b == [.recreateTable "items" b]) s!"Expected a rebuild: {repr a} to {repr b}"
+  -- Changes SQLite cannot make in place, with the copied and lost columns
+  let toItems : ForeignKey := { table := "items", column := "id" }
+  let rebuilds : List (Schema × Schema × List String × List String) :=
+    [ ([.int "a", .int "b"], [.int "b", .int "a"], ["b", "a"], [])
+    , ([.int "a"], [.int "a" .unique], ["a"], [])
+    , ([.int "a" .unique], [.int "a"], ["a"], [])
+    , ([.int "a"], [.nullInt "a"], ["a"], [])
+    , ([.int "a"], [.int "a", .nullText "u" .unique], ["a"], [])
+    , ([.int "a"], [.int "a" .none toItems], ["a"], [])
+    , ([.int "a" .none toItems], [.int "a"], ["a"], [])
+    , ([.int "a", .text "u" .unique], [.int "a"], ["a"], ["u"])
+    , ([.int "a", .int "p" .none toItems], [.int "a"], ["a"], ["p"])
+    , ([.int "id" .primaryKey, .int "a"], [.int "a"], ["a"], ["id"])
+    , ([.int "a", .int "b"], [.nullText "b", .int "a"], ["a"], ["b"]) ]
+  for (a, b, copyCols, lostCols) in rebuilds do
+    expect (plan a b == [.rebuildTable "items" "leanquill_rebuild_items" b copyCols lostCols])
+      s!"Expected a rebuild with rows: {repr a} to {repr b}"
     expect (applyMigrationPlan (some a) (plan a b) == some b) "Rebuild must reach the target"
+    expect (isDestructiveMigration (plan a b) == !lostCols.isEmpty) "Only lost columns make a rebuild destructive"
+    expect ((plan a b).flatMap classifyMigrationOp == .tableCopy "items" :: lostCols.map .destructiveDrop) "Rebuild hazards"
+  -- No safe copy: incompatible NOT NULL column, new NOT NULL column, narrowed nullability, nothing in common
+  let recreates : List (Schema × Schema) :=
+    [ (itemsDropped, itemsRetyped)
+    , ([.int "a"], [.int "a", .text "u" .unique])
+    , ([.nullInt "a", .int "b"], [.int "a", .int "b"])
+    , ([.int "a"], [.nullInt "id" .primaryKey, .int "a"])
+    , ([.int "a"], [.int "b"]) ]
+  for (a, b) in recreates do
+    expect (plan a b == [.recreateTable "items" b]) s!"Expected an empty rebuild: {repr a} to {repr b}"
+    expect (applyMigrationPlan (some a) (plan a b) == some b) "Recreation must reach the target"
+    expect (isDestructiveMigration (plan a b)) "Recreation is destructive"
+  expect (plan [.int "a"] [.int "a", .nullInt "p" .none toItems] == [.addColumn "items" (.nullInt "p" .none toItems)])
+    "A foreign key column can be added in place"
+  -- The row-level model keeps copied values and fills new columns with NULL
+  expect (rebuildRow [.int "a", .text "b"] [.nullText "c", .text "b", .int "a"] ["b", "a"] [.int 1, .text "x"] ==
+    [.null, .text "x", .int 1]) "Rebuilt row"
   expect ((plan itemsAdded itemsDropped).flatMap classifyMigrationOp == [.destructiveDrop "quantity"]) "Drop hazard"
   expect ((plan itemsDropped itemsRetyped).flatMap classifyMigrationOp == [.tableRebuild "items"]) "Rebuild hazard"
   expect (classifyMigrationOp (.addColumn "items" (.int "n")) == [.notNullAddWithoutDefault "n"]) "NOT NULL hazard"
@@ -610,7 +635,8 @@ private def testMigrationPlanner : IO Unit := do
     [ .createTable "items" itemsSchema
     , .addColumn "items" (.nullBool "b\"q")
     , .dropColumn "items" "quantity"
-    , .recreateTable "items" itemsRetyped ]
+    , .recreateTable "items" itemsRetyped
+    , .rebuildTable "items" "tmp" itemsRetyped ["sku", "id"] ["quantity"] ]
   for d in [Dialect.sqlite, .postgres] do
     for op in ops do
       expect (parseMigrationOpFor d (emitMigrationOpFor d op) == some (op.ddlNormFor d)) "Migration DDL parse-back"
@@ -624,7 +650,23 @@ private def testMigrationPlanner : IO Unit := do
     ["ALTER TABLE \"items\" ADD COLUMN \"b\" BOOLEAN"]) "PostgreSQL ADD COLUMN SQL"
   expect (sqls (compileMigrationOp (.recreateTable "t" [.nullInt "a"])) ==
     ["DROP TABLE \"t\"", "CREATE TABLE \"t\" (\"a\" INTEGER) STRICT"]) "Rebuild SQL"
+  let rebuild : MigrationOp := .rebuildTable "t" "tmp" [.nullBool "b", .int "a" .unique] ["b", "a"] []
+  for (d, create) in
+      [ (Dialect.sqlite, "CREATE TABLE \"tmp\" (\"b\" INTEGER, \"a\" INTEGER UNIQUE NOT NULL) STRICT")
+      , (.postgres, "CREATE TABLE \"tmp\" (\"b\" BOOLEAN, \"a\" BIGINT UNIQUE NOT NULL)") ] do
+    expect (sqls (compileMigrationOpFor d rebuild) ==
+      [ create
+      , "INSERT INTO \"tmp\" (\"b\", \"a\") SELECT \"t\".\"b\", \"t\".\"a\" FROM \"t\""
+      , "DROP TABLE \"t\""
+      , "ALTER TABLE \"tmp\" RENAME TO \"t\"" ]) "Rebuild with rows SQL"
   expect (!(compileMigrationOp (.dropColumn "" "a")).isOk) "Invalid table names must be rejected"
+  let invalidRebuilds : List MigrationOp :=
+    [ .rebuildTable "t" "t" [.int "a"] ["a"] []
+    , .rebuildTable "t" "tmp" [.int "a"] [] []
+    , .rebuildTable "t" "tmp" [.int "a"] ["a", "a"] []
+    , .rebuildTable "t" "tmp" [.int "a"] ["b"] [] ]
+  for op in invalidRebuilds do
+    expect (!(compileMigrationOp op).isOk) s!"Invalid rebuild must be rejected: {repr op}"
 
 private def testMigrationExecution : IO Unit := do
   let db ← Database.openMemory
@@ -698,13 +740,296 @@ private def testMigrationExecution : IO Unit := do
     let _ ← db.execRaw { sql := ddl }
     expectThrows (db.inspectTableSchema name) s!"Unsupported live table: {name}"
 
+private abbrev partsSchema : Schema :=
+  [ .int "id" .primaryKey
+  , .int "item_id" .none (some { table := "items", column := "id", onDelete := some .cascade })
+  , .nullInt "alt_id" .none (some { table := "items", column := "id", onDelete := some .setNull })
+  , .text "label"
+  ]
+
+private abbrev partsReordered : Schema :=
+  [ .int "id" .primaryKey
+  , .text "label" .unique
+  , .nullText "extra"
+  , .nullInt "alt_id" .none (some { table := "items", column := "id", onDelete := some .setNull })
+  , .int "item_id" .none (some { table := "items", column := "id", onDelete := some .cascade })
+  ]
+
+private abbrev itemsReordered : Schema :=
+  [ .int "id" .primaryKey
+  , .text "name" .unique
+  , .text "sku" .unique
+  , .nullInt "quantity"
+  , .bool "active"
+  , .nullText "origin"
+  ]
+
+private def parts : Table "parts" partsSchema := {}
+private def partsReorderedTable : Table "parts" partsReordered := {}
+private def itemsReorderedTable : Table "items" itemsReordered := {}
+
+private def partsByItem := createIndex parts "parts_by_item" ["item_id", "label"]
+
+-- Unknown, repeated, or missing columns and invalid index names do not elaborate
+example : True := by
+  fail_if_success have := createIndex parts "i" ["missing"]
+  fail_if_success have := createIndex parts "i" ["label", "label"]
+  fail_if_success have := createIndex parts "i" []
+  fail_if_success have := createIndex parts "" ["label"]
+  fail_if_success have := dropIndex ""
+  have := createIndex parts "i" ["label"]
+  trivial
+
+private def testForeignKeyAndIndexSql : IO Unit := do
+  expectSql (createTable parts).compile
+    "CREATE TABLE \"parts\" (\"id\" INTEGER PRIMARY KEY NOT NULL, \"item_id\" INTEGER NOT NULL REFERENCES \"items\" (\"id\") ON DELETE CASCADE, \"alt_id\" INTEGER REFERENCES \"items\" (\"id\") ON DELETE SET NULL, \"label\" TEXT NOT NULL) STRICT"
+  expectSql ((createTable parts).compileFor .postgres)
+    "CREATE TABLE \"parts\" (\"id\" BIGINT PRIMARY KEY NOT NULL, \"item_id\" BIGINT NOT NULL REFERENCES \"items\" (\"id\") ON DELETE CASCADE, \"alt_id\" BIGINT REFERENCES \"items\" (\"id\") ON DELETE SET NULL, \"label\" TEXT NOT NULL)"
+  let uniqueIndex := createIndex parts "u" ["label"] (unique := true) (ifNotExists := true)
+  for d in [Dialect.sqlite, .postgres] do
+    expectSql (partsByItem.compileFor d) "CREATE INDEX \"parts_by_item\" ON \"parts\" (\"item_id\", \"label\")"
+    expectSql (uniqueIndex.compileFor d) "CREATE UNIQUE INDEX IF NOT EXISTS \"u\" ON \"parts\" (\"label\")"
+    expectSql ((dropIndex "u").compileFor d) "DROP INDEX \"u\""
+    expectSql ((dropIndex "u" (ifExists := true)).compileFor d) "DROP INDEX IF EXISTS \"u\""
+    lexRoundTrip d (createTable parts).toRaw "REFERENCES"
+    lexRoundTrip d partsByItem.toRaw "CREATE INDEX"
+    lexRoundTrip d uniqueIndex.toRaw "CREATE UNIQUE INDEX"
+    lexRoundTrip d (dropIndex "u").toRaw "DROP INDEX"
+    lexRoundTrip d (dropIndex "u" (ifExists := true)).toRaw "DROP INDEX IF EXISTS"
+    for action in [none, some FkAction.cascade, some .setNull, some .restrict] do
+      let cols : Schema := [.nullInt "p" .unique (some { table := "a\"b", column := "c", onDelete := action }), .int "q"]
+      lexRoundTrip d (.createTable { tableName := "t", columns := cols }) s!"ON DELETE {repr action}"
+  let invalid : List RawStmt :=
+    [ .createIndex { indexName := "", tableName := "t", columns := ["a"] }
+    , .createIndex { indexName := "i", tableName := "", columns := ["a"] }
+    , .createIndex { indexName := "i", tableName := "t", columns := [] }
+    , .createIndex { indexName := "i", tableName := "t", columns := ["a", "a"] }
+    , .dropIndex { indexName := "" }
+    , .createTable { tableName := "t", columns := [.int "a" .none (some { table := "", column := "id" })] } ]
+  for stmt in invalid do
+    expect (!(compileRaw stmt).isOk) s!"Invalid statement must be rejected: {repr stmt}"
+
+private def insertItem (db : Database) (sku name : String) (quantity : Int64) : IO Unit := do
+  let _ ← db.execInsert
+    (insertInto items
+      |>.col "sku" sku
+      |>.col "name" name
+      |>.col "quantity" quantity
+      |>.col "active" true
+      |>.build)
+
+private def insertPart (db : Database) (itemId : Int64) (altId : Option Int64) (label : String) : IO Unit := do
+  let _ ← db.execInsert
+    (insertInto parts
+      |>.col "item_id" itemId
+      |>.col "alt_id" altId
+      |>.col "label" label
+      |>.build)
+
+private def partRows (db : Database) : IO (List (Int64 × Int64 × Option Int64 × String × Unit)) :=
+  db.query (fromTable parts |>.selectAll)
+
+private def indexNames (db : Database) (tableName : String) : IO (List String) := do
+  let rows : List (String × Unit) ← db.queryRaw
+    { sql := "SELECT name FROM sqlite_schema WHERE type = 'index' AND sql IS NOT NULL AND tbl_name = ?1 ORDER BY name",
+      params := [.text tableName] }
+    [.text "name"]
+  return rows.map (·.1)
+
+private def testForeignKeyAndIndexExecution : IO Unit := do
+  let db ← Database.openMemory
+  db.createTable (createTable items)
+  db.createTable (createTable parts)
+  match ← db.verifyTableSchema parts with
+  | .ok () => pure ()
+  | .error msg => throw (.userError s!"verifyTableSchema parts failed: {msg}")
+  let withoutFk : Table "parts" [.int "id" .primaryKey, .int "item_id", .nullInt "alt_id", .text "label"] := {}
+  match ← db.verifyTableSchema withoutFk with
+  | .error _ => pure ()
+  | .ok () => throw (.userError "verifyTableSchema must detect an undeclared foreign key")
+  expect ((← db.inspectTableSchema "parts") == some partsSchema) "Inspected foreign keys"
+  expect ((← db.migrateTable parts) == []) "A table with foreign keys needs no migration"
+
+  -- SQLite enforces foreign keys only after enableForeignKeys, which has no effect in a transaction
+  expect (!(← db.foreignKeysEnabled)) "Foreign keys are not enforced by default"
+  insertPart db 99 none "orphan"
+  let _ ← db.execDelete (deleteFrom parts)
+  expectThrows (db.transaction (·.enableForeignKeys)) "enableForeignKeys inside a transaction"
+  db.enableForeignKeys
+  expect (← db.foreignKeysEnabled) "Foreign keys must be enforced"
+  expectThrows (insertPart db 99 none "orphan") "Missing parent row"
+  insertItem db "A" "Sencha" 1
+  insertItem db "B" "Matcha" 2
+  insertPart db 1 (some 2) "lid"
+  insertPart db 2 (some 1) "cup"
+  let _ ← db.execDelete (deleteFrom items |>.where' (fun r => r.col "items" "sku" ==. "A"))
+  let rows : List (Int64 × Int64 × Option Int64 × String × Unit) ← db.query (fromTable parts |>.selectAll)
+  expect (rows == [(2, 2, none, "cup", ())]) s!"ON DELETE CASCADE and SET NULL mismatch: {repr rows}"
+
+  -- ON DELETE RESTRICT
+  let strictParts : Table "strict_parts" [.int "item_id" .none (some { table := "items", column := "id", onDelete := some .restrict })] := {}
+  db.createTable (createTable strictParts)
+  let _ ← db.execInsert (insertInto strictParts |>.col "item_id" (2 : Int64) |>.build)
+  expectThrows (db.execDelete (deleteFrom items)) "ON DELETE RESTRICT"
+
+  -- CREATE INDEX, uniqueness, and DROP INDEX
+  db.createIndex partsByItem
+  expectThrows (db.createIndex partsByItem) "Index already exists"
+  db.createIndex (createIndex parts "parts_by_item" ["item_id"] (ifNotExists := true))
+  db.createIndex (createIndex parts "parts_label" ["label"] (unique := true))
+  expect ((← indexNames db "parts") == ["parts_by_item", "parts_label"]) "Created indexes"
+  expectThrows (insertPart db 2 none "cup") "UNIQUE INDEX must reject duplicates"
+  expect ((← db.migrateTable parts) == []) "Separate indexes are not part of the schema"
+  db.dropIndex (dropIndex "parts_label")
+  insertPart db 2 none "cup"
+  expectThrows (db.dropIndex (dropIndex "parts_label")) "Index does not exist"
+  db.dropIndex (dropIndex "parts_label" (ifExists := true))
+  expect ((← indexNames db "parts") == ["parts_by_item"]) "Dropped index"
+
+  -- Foreign keys outside the Schema model are reported
+  for (name, ddl) in
+      [ ("fk_update", "CREATE TABLE fk_update (a INTEGER REFERENCES items (id) ON UPDATE CASCADE) STRICT")
+      , ("fk_default", "CREATE TABLE fk_default (a INTEGER REFERENCES items (id) ON DELETE SET DEFAULT) STRICT")
+      , ("fk_implicit", "CREATE TABLE fk_implicit (a INTEGER REFERENCES items) STRICT")
+      , ("fk_double", "CREATE TABLE fk_double (a INTEGER REFERENCES items (id) REFERENCES parts (id)) STRICT")
+      , ("fk_multi", "CREATE TABLE fk_multi (a INTEGER, b INTEGER, FOREIGN KEY (a, b) REFERENCES items (id, sku)) STRICT") ] do
+    let _ ← db.execRaw { sql := ddl }
+    expectThrows (db.inspectTableSchema name) s!"Unsupported foreign key: {name}"
+
+private def testRebuildExecution : IO Unit := do
+  let db ← Database.openMemory
+  db.enableForeignKeys
+  db.createTable (createTable items)
+  db.createTable (createTable parts)
+  db.createIndex (createIndex items "items_quantity" ["quantity", "sku"])
+  insertItem db "A" "Sencha" 12
+  insertItem db "B" "Matcha" 5
+  insertItem db "C" "It's \"tea\"" (-9223372036854775808)
+  insertPart db 1 (some 2) "lid"
+  insertPart db 3 none "cup"
+  let _ ← db.execDelete (deleteFrom items |>.where' (fun r => r.col "items" "sku" ==. "B"))
+  let _ ← db.execRaw { sql := "CREATE TABLE log (n INTEGER) STRICT" }
+  let _ ← db.execRaw { sql := "CREATE TRIGGER items_log AFTER INSERT ON items BEGIN INSERT INTO log VALUES (NEW.id); END" }
+  let before ← partRows db
+  expect (before == [(1, 1, none, "lid", ()), (2, 3, none, "cup", ())]) "Rows before the rebuild"
+
+  -- Reordering, a new UNIQUE, relaxed nullability, and a new nullable column copy every row.
+  -- No destructive opt-in is needed, and referencing rows survive the DROP TABLE.
+  let plan ← db.planTableMigration itemsReorderedTable
+  expect (plan == [.rebuildTable "items" "leanquill_rebuild_items" itemsReordered
+    ["id", "name", "sku", "quantity", "active"] []]) s!"Live rebuild plan: {repr plan}"
+  expect (!isDestructiveMigration plan) "A full copy is not destructive"
+  -- Inside a transaction SQLite cannot suspend foreign keys, so DROP TABLE would delete parts rows
+  expectThrows (db.transaction (·.migrateTable itemsReorderedTable)) "Rebuild of a referenced table in a transaction"
+  expect ((← partRows db) == before) "Refused rebuild must keep referencing rows"
+  expect ((← db.migrateTable itemsReorderedTable) == plan) "Rebuild migration"
+  expect ((← db.migrateTable itemsReorderedTable) == []) "Rebuild re-run must be a no-op"
+  match ← db.verifyTableSchema itemsReorderedTable with
+  | .ok () => pure ()
+  | .error msg => throw (.userError s!"Rebuilt table does not match: {msg}")
+  let rebuilt : List (Int64 × String × String × Option Int64 × Bool × Option String × Unit) ←
+    db.query (fromTable itemsReorderedTable |>.orderBy (fun r => r.col "items" "id") |>.selectAll)
+  expect (rebuilt == [(1, "Sencha", "A", some 12, true, none, ()),
+    (3, "It's \"tea\"", "C", some (-9223372036854775808), true, none, ())]) s!"Rebuild must keep every row: {repr rebuilt}"
+  expect ((← partRows db) == before) "Referencing rows must survive the rebuild"
+  expect (← db.foreignKeysEnabled) "Foreign keys must be enforced again"
+  expect ((← indexNames db "items") == ["items_quantity"]) "Indexes must survive the rebuild"
+  let logged : List (Int64 × Unit) ← db.queryRaw { sql := "SELECT n FROM log" } [.int "n"]
+  expect logged.isEmpty "Triggers must not fire for copied rows"
+  let _ ← db.execInsert
+    (insertInto itemsReorderedTable |>.col "name" "Hojicha" |>.col "sku" "D" |>.col "active" true |>.build)
+  let logged : List (Int64 × Unit) ← db.queryRaw { sql := "SELECT n FROM log" } [.int "n"]
+  expect (logged == [(4, ())]) "Triggers must survive the rebuild"
+  let hojicha :=
+    insertInto itemsReorderedTable |>.col "name" "Hojicha" |>.col "sku" "E" |>.col "active" true |>.build
+  expectThrows (db.execInsert hojicha) "The new UNIQUE constraint must be enforced"
+
+  -- The referencing table can be rebuilt too, also inside a transaction, and keeps its foreign keys
+  let partsPlan ← db.transaction (·.migrateTable partsReorderedTable)
+  expect (partsPlan == [.rebuildTable "parts" "leanquill_rebuild_parts" partsReordered
+    ["id", "label", "alt_id", "item_id"] []]) "Foreign key columns are copied"
+  let _ ← db.execDelete (deleteFrom itemsReorderedTable |>.where' (fun r => r.col "items" "id" ==. (1 : Int64)))
+  let partsLeft : List (Int64 × String × Option String × Option Int64 × Int64 × Unit) ←
+    db.query (fromTable partsReorderedTable |>.selectAll)
+  expect (partsLeft == [(2, "cup", none, none, 3, ())]) "Rebuilt foreign keys must cascade"
+
+  -- Existing rows that violate a new constraint abort the migration without changes
+  let small : Table "small" [.int "a", .int "b"] := {}
+  let uniqueSmall : Table "small" [.int "a" .unique, .int "b"] := {}
+  let narrowSmall : Table "small" [.int "a" .unique] := {}
+  db.createTable (createTable small)
+  db.createIndex (createIndex small "small_b" ["b"])
+  for (a, b) in ([(1, 1), (1, 2)] : List (Int64 × Int64)) do
+    let _ ← db.execInsert (insertInto small |>.col "a" a |>.col "b" b |>.build)
+  expectThrows (db.migrateTable uniqueSmall) "Duplicate values violate the new UNIQUE constraint"
+  expect ((← db.inspectTableSchema "small") == some [.int "a", .int "b"]) "Failed rebuild must keep the schema"
+  let smallRows : List (Int64 × Int64 × Unit) ← db.query (fromTable small |>.selectAll)
+  expect (smallRows == [(1, 1, ()), (1, 2, ())]) "Failed rebuild must keep the rows"
+  expect (← db.foreignKeysEnabled) "Foreign keys must be enforced after a failed migration"
+
+  -- A partial copy is destructive, and an index on a lost column blocks it
+  let _ ← db.execDelete (deleteFrom small |>.where' (fun r => r.col "small" "b" ==. (2 : Int64)))
+  expectThrows (db.migrateTable narrowSmall) "A partial copy requires allowDestructive"
+  expectThrows (db.migrateTable narrowSmall (allowDestructive := true)) "An index on a lost column blocks the rebuild"
+  db.dropIndex (dropIndex "small_b")
+  expect ((← db.migrateTable narrowSmall (allowDestructive := true)) ==
+    [.rebuildTable "small" "leanquill_rebuild_small" [.int "a" .unique] ["a"] ["b"]]) "Partial copy"
+  let narrowRows : List (Int64 × Unit) ← db.query (fromTable narrowSmall |>.selectAll)
+  expect (narrowRows == [(1, ())]) "Partial copy must keep the copied column"
+
+  -- Adding a foreign key checks existing rows, and recreating a referenced table reports orphans
+  let owned : Table "small" [.int "a" .unique (some { table := "items", column := "id" })] := {}
+  expectThrows (db.migrateTable owned) "Existing rows must satisfy a new foreign key"
+  let _ ← db.execUpdate (updateTable narrowSmall |>.set "a" (3 : Int64))
+  expect ((← db.migrateTable owned).length == 1) "New foreign key"
+  let retyped : Table "items" [.text "id" .primaryKey] := {}
+  expectThrows (db.migrateTable retyped (allowDestructive := true)) "Recreating a referenced table must not leave orphans"
+  expect ((← db.query (fromTable itemsReorderedTable |>.selectAll)).length == 2) "Refused recreation must keep rows"
+
+  -- SQLite cannot rename a table while a view refers to the dropped name, so the migration rolls back
+  let viewed : Table "viewed" [.int "a", .int "b"] := {}
+  let viewedReordered : Table "viewed" [.int "b", .int "a"] := {}
+  db.createTable (createTable viewed)
+  let _ ← db.execInsert (insertInto viewed |>.col "a" (1 : Int64) |>.col "b" (2 : Int64) |>.build)
+  let _ ← db.execRaw { sql := "CREATE VIEW viewed_a AS SELECT a FROM viewed" }
+  expectThrows (db.migrateTable viewedReordered) "Rebuild of a table used by a view"
+  let viewedRows : List (Int64 × Unit) ← db.queryRaw { sql := "SELECT a FROM viewed_a" } [.int "a"]
+  expect (viewedRows == [(1, ())]) "Refused rebuild must keep the table and its view"
+  let _ ← db.execRaw { sql := "DROP VIEW viewed_a" }
+  expect ((← db.migrateTable viewedReordered).length == 1) "Rebuild after dropping the view"
+
+  -- ADD COLUMN accepts a foreign key while foreign keys are enforced
+  let linked : Table "viewed" [.int "b", .int "a", .nullInt "item" .none (some { table := "items", column := "id", onDelete := some .setNull })] := {}
+  expect (((← db.migrateTable linked).map MigrationOp.isDestructive) == [false]) "ADD COLUMN with a foreign key"
+  expect ((← db.migrateTable linked) == []) "ADD COLUMN with a foreign key re-run must be a no-op"
+  let link (item : Int64) := updateTable linked |>.set "item" item
+  expectThrows (db.execUpdate (link 99)) "An added foreign key must be enforced"
+  expect ((← db.execUpdate (link 3)) == 1) "An added foreign key accepts an existing row"
+
+  -- Self-referencing tables
+  let tree : Table "tree" [.int "id" .primaryKey, .nullInt "up" .none (some { table := "tree", column := "id", onDelete := some .cascade })] := {}
+  let treeReordered : Table "tree" [.nullInt "up" .none (some { table := "tree", column := "id", onDelete := some .cascade }), .int "id" .primaryKey] := {}
+  db.createTable (createTable tree)
+  for (id, up) in ([(1, none), (2, some 1), (3, some 2)] : List (Int64 × Option Int64)) do
+    let _ ← db.execInsert (insertInto tree |>.col "id" id |>.col "up" up |>.build)
+  expect ((← db.migrateTable treeReordered).length == 1) "Self-referencing rebuild"
+  let treeRows : List (Option Int64 × Int64 × Unit) ←
+    db.query (fromTable treeReordered |>.orderBy (fun r => r.col "tree" "id") |>.selectAll)
+  expect (treeRows == [(none, 1, ()), (some 1, 2, ()), (some 2, 3, ())])
+    "Self-referencing rows must survive"
+  let _ ← db.execDelete (deleteFrom treeReordered |>.where' (fun r => r.col "tree" "id" ==. (1 : Int64)))
+  expect ((← db.query (fromTable treeReordered |>.selectAll)).isEmpty) "Self-referencing cascade after the rebuild"
+
 def main : IO Unit := do
   testPureCompiler
   testQuillRow
   testPostgresDialect
   testAggregateValidity
   testMigrationPlanner
+  testForeignKeyAndIndexSql
   testSqliteExecution
   testAggregateExecution
   testMigrationExecution
+  testForeignKeyAndIndexExecution
+  testRebuildExecution
   IO.println "All leanquill unit and SQLite integration tests passed."
