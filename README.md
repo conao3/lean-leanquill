@@ -19,10 +19,13 @@
   <a href="#proved-compiler-guarantees">Proved guarantees</a> |
   <a href="#sqlite-driver">SQLite driver</a> |
   <a href="#name">Name</a> |
-  <a href="#development">Development</a>
+  <a href="#development">Development</a> |
+  <a href="https://sample.conao3.com/leanquill/">Live demo</a>
 </p>
 
 Hand-written SQL strings drift from table definitions: misspelled column names silently turn into string literals under SQLite's double-quote quirk, `LEFT JOIN` columns produce unexpected `NULL` values at runtime, and parameter slots fall out of sync with bound values. `leanquill` checks table schemas, column types (`Int64`, `String`, `Bool`), nullability, and `LEFT JOIN` null lifting at compile time. It compiles queries to parameterized SQLite `STRICT` SQL with Lean 4 proofs over SQL emission, parameter binding, and row encoding/decoding, then executes them through [leansqlite](https://github.com/leanprover/leansqlite).
+
+An interactive browser demo compiling typed SQL queries with `leanquill` is maintained in [conao3/sample](https://github.com/conao3/sample) and served at https://sample.conao3.com/leanquill/.
 
 ## Try the demo
 
@@ -82,7 +85,7 @@ Use Lean `v4.35.0`. Add `leanquill` to `lakefile.toml` and run `lake update`:
 [[require]]
 name = "leanquill"
 git = "https://github.com/conao3/lean-leanquill"
-rev = "master"
+rev = "v0.1.0"
 ```
 
 The package exports 2 `lean_lib` targets:
