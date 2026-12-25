@@ -171,6 +171,17 @@ private def script : Emit Unit := do
       |>.where' (fun r => Expr.inListOf (r.col "items" "sku") ["TEA-01", "TEA-02"] &&. r.col "items" "active" ==. false)
       |>.selectAll).compileFor .postgres)
     ["2|TEA-02|Matcha|5|f"]
+  run "NOT inside other expressions"
+    ((fromTable items
+      |>.leftJoin notes (fun r => r.col "items" "id" ==. r.col "notes" "item_id" &&. r.col "notes" "id" ==. (1 : Int64))
+      |>.orderBy (fun r => r.col "items" "id")
+      |>.select (fun r =>
+        let noBody := Expr.not (r.col "notes" "body" ==. "First harvest")
+        .cons "id" (r.col "items" "id")
+          (.cons "unknown" (.isNull noBody)
+            (.cons "among" (.inList noBody true [])
+              (.single "right" (r.col "items" "active" ==. Expr.not (r.col "items" "active"))))))).compileFor .postgres)
+    ["1|f|f|f", "2|t|<NULL>|f", "3|t|<NULL>|f"]
   run "SELECT by a bound SQL payload"
     ((fromTable items |>.where' (fun r => r.col "items" "name" ==. payload)
       |>.select (fun r => .single "id" (r.col "items" "id"))).compileFor .postgres) ["3"]

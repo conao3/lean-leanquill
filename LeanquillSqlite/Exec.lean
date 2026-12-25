@@ -21,11 +21,24 @@ private def bindTypedParams (stmt : SQLite.Stmt) (params : List TypedParam) : IO
     bindSqlValue stmt idx p.value
     idx := idx + 1
 
+/-- Bind the parameters of a `RawSql`. SQLite reads an unbound parameter as `NULL`, so a wrong number
+of parameters is an error. -/
 private def bindRawParams (stmt : SQLite.Stmt) (params : List SqlValue) : IO Unit := do
+  let expected := (← stmt.bindParameterCount).toNat
+  if params.length != expected then
+    throw (.userError s!"Raw SQL expects {expected} parameters, got {params.length}")
   let mut idx : Int32 := 1
   for v in params do
     bindSqlValue stmt idx v
     idx := idx + 1
+
+/-- Read a `TEXT` cell by its length in bytes. `columnText` alone stops at the first NUL byte, but it
+must run first because it converts the cell to UTF-8. -/
+private def readText (stmt : SQLite.Stmt) (col : ColumnDef) (idx : Int32) : IO String := do
+  let _ ← stmt.columnText idx
+  match String.fromUTF8? (← stmt.columnBlob idx) with
+  | some s => return s
+  | none => throw (.userError s!"Column '{col.name}' returned TEXT that is not valid UTF-8")
 
 private def readCell (stmt : SQLite.Stmt) (col : ColumnDef) (idx : Int32) : IO SqlValue := do
   match ← stmt.columnType idx with
@@ -38,7 +51,7 @@ private def readCell (stmt : SQLite.Stmt) (col : ColumnDef) (idx : Int32) : IO S
       else if n == 1 then return .bool true
       else throw (.userError s!"Column '{col.name}' expected boolean 0 or 1, got INTEGER {n}")
     | _ => return .int n
-  | .text => return .text (← stmt.columnText idx)
+  | .text => return .text (← readText stmt col idx)
   | .float =>
     throw (.userError s!"Column '{col.name}' returned unexpected FLOAT value (possible integer overflow or non-STRICT table)")
   | .blob =>
@@ -312,8 +325,20 @@ private def foreignKeys (sess : Session) (tableName : String) : IO (List (String
     found := found.push (column, { table, column := refColumn, onDelete := action })
   return found.toList
 
-/-- Verify at startup that a live SQLite table matches a declared `Table` schema via `PRAGMA table_info`
-and `PRAGMA foreign_key_list`. -/
+/-- Names of columns that a non-partial `UNIQUE` constraint or index covers alone. -/
+private def enforcedUniqueColumns (sess : Session) (tableName : String) : IO (List String) := do
+  let indexes ← pragmaRows sess ("PRAGMA index_list(" ++ quoteIdent tableName ++ ")") fun stmt => do
+    return (← stmt.columnText 1, (← stmt.columnInt64 2) != 0 && (← stmt.columnInt64 4) == 0)
+  let covered ← (indexes.filter (·.2)).mapM fun (indexName, _) =>
+    pragmaRows sess ("PRAGMA index_info(" ++ quoteIdent indexName ++ ")") (·.columnText 2)
+  return covered.filterMap fun
+    | [col] => some col
+    | _ => none
+
+/-- Verify at startup that a live SQLite table matches a declared `Table` schema via `PRAGMA table_info`,
+`PRAGMA index_list`, and `PRAGMA foreign_key_list`. A declared `UNIQUE` column may be backed by a
+constraint or by a separate unique index. Undeclared `UNIQUE` constraints are not reported. An
+`INTEGER PRIMARY KEY` never stores `NULL`, so its `NOT NULL` is not compared. -/
 def verifyTableSchema {name : String} {s : Schema} (sess : Session) (_t : Table name s) :
     IO (Except String Unit) := do
   let st ← sess.ref.get
@@ -339,11 +364,16 @@ def verifyTableSchema {name : String} {s : Schema} (sess : Session) (_t : Table 
       if atype.toUpper != expType then
         return .error s!"Table '{name}.{aname}' type mismatch: expected {expType}, found {atype}"
       let expNotNull := !exp.sqlType.nullable
-      if annotNull != expNotNull then
+      let rowIdKey := apk && exp.constraint == .primaryKey && expType == "INTEGER"
+      if annotNull != expNotNull && !rowIdKey then
         return .error s!"Table '{name}.{aname}' NOT NULL mismatch: expected {expNotNull}, found {annotNull}"
       let expPk := exp.constraint == .primaryKey
       if apk != expPk then
         return .error s!"Table '{name}.{aname}' PRIMARY KEY mismatch: expected {expPk}, found {apk}"
+    let uniques ← sess.enforcedUniqueColumns name
+    for exp in s do
+      if exp.constraint == .unique && !uniques.contains exp.name then
+        return .error s!"Table '{name}.{exp.name}' UNIQUE mismatch: no UNIQUE constraint or index covers the column"
     let fks ← try sess.foreignKeys name catch err => return .error (toString err)
     for exp in s do
       let live := fks.lookup exp.name
@@ -371,7 +401,7 @@ private def uniqueColumns (sess : Session) (tableName : String) : IO (List Strin
 
 /-- Read the live columns of a table via `PRAGMA table_info`, `PRAGMA index_list`, and
 `PRAGMA foreign_key_list`. Returns `none` if the table does not exist, and throws if a column type or constraint cannot be
-represented as a `Schema`. SQLite stores `Bool` as `INTEGER`, so such columns are read back as `Int64`
+represented as a `Schema`, or if the table has generated columns. SQLite stores `Bool` as `INTEGER`, so such columns are read back as `Int64`
 columns (see `Schema.sqliteLiveNorm`). -/
 def inspectTableSchema (sess : Session) (tableName : String) : IO (Option Schema) := do
   if !validIdent tableName then
@@ -384,6 +414,10 @@ def inspectTableSchema (sess : Session) (tableName : String) : IO (Option Schema
     return (colName, colType, notNull != 0, pk != 0)
   if cols.isEmpty then
     return none
+  -- `table_info` omits generated columns, which a rebuild would drop without reporting them
+  let hidden ← pragmaRows sess ("PRAGMA table_xinfo(" ++ quoteIdent tableName ++ ")") (·.columnInt64 6)
+  if hidden.any (· != 0) then
+    throw (.userError s!"Table '{tableName}' has generated or hidden columns, which Schema cannot represent")
   if (cols.filter (·.2.2.2)).length > 1 then
     throw (.userError s!"Table '{tableName}' has a composite PRIMARY KEY, which Schema cannot represent")
   let uniques ← uniqueColumns sess tableName

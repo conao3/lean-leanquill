@@ -5,7 +5,7 @@
 ## Repository Layout and Boundaries
 
 - `Leanquill` (`Leanquill.lean`, `Leanquill/`): pure Lean 4 core (`Init` and `Std` only; no `SQLite` or `Lean` compiler imports). Contains the typed query builder, type-erased raw AST, SQL token emitter, lexical/syntactic round-trip parsers, row codec, `quill_row` instance macro (`RowMacro.lean`, written with `Init` macros only), aggregate expressions (`AggExpr.lean`), migration planner (`Migrate.lean`), and kernel-checked theorems.
-- `LeanquillSqlite` (`LeanquillSqlite.lean`, `LeanquillSqlite/`): SQLite execution driver importing only `Leanquill` and `SQLite.LowLevel` from `leanprover/leansqlite` (`v4.35.0`, commit `4ed2f27ecf81792abc8ff848670ac4356d0c4794`). Provides `Std.Mutex`-protected `Database`, `Session`, prepared-statement caching, transactions, NUL-byte rejection, storage-class normalization, schema verification and inspection through `PRAGMA table_info`, `index_list`, and `foreign_key_list`, foreign key enforcement, table migration, and the explicit `RawSql` escape hatch.
+- `LeanquillSqlite` (`LeanquillSqlite.lean`, `LeanquillSqlite/`): SQLite execution driver importing only `Leanquill` and `SQLite.LowLevel` from `leanprover/leansqlite` (`v4.35.0`, commit `4ed2f27ecf81792abc8ff848670ac4356d0c4794`). Provides `Std.Mutex`-protected `Database`, `Session`, a prepared-statement cache bounded by `maxCachedStatements`, transactions, NUL-byte rejection, storage-class normalization, `RawSql` parameter count checks, schema verification and inspection through `PRAGMA table_info`, `table_xinfo`, `index_list`, and `foreign_key_list`, foreign key enforcement, table migration, and the explicit `RawSql` escape hatch.
 - `Main.lean` (`leanquill-demo`): runnable end-to-end demo executed by `nix run`.
 - `TestMain.lean` (`leanquill_test`): unit tests and real in-memory SQLite integration tests executed by `lake test`.
 - `scripts/Audit.lean`: axiom audit verifying every `Leanquill` and `LeanquillSqlite` declaration depends only on standard axioms (`propext`, `Classical.choice`, `Quot.sound`).
@@ -48,9 +48,10 @@ Compiler theorems are stated for every `Dialect` (`...With d`, `...For d`). Name
 
 - SQLite 3.51.1 parser, query planner, and `STRICT` table enforcement bundled in `leanprover/leansqlite`.
 - `applyMigrationOp` as a model of SQLite `ALTER TABLE`, and `rebuildRow` as a model of `INSERT INTO ... SELECT` (checked against live SQLite in `TestMain.lean`).
+- Operator precedence in both databases: `parseExprAux` accepts only the emitted form, so `emitExpr` must parenthesize every operator, including `(NOT e)`. `testNotPrecedence` and `scripts/check_postgres.sh` check it on live databases.
 - PostgreSQL's parser and executor (representative statements are executed in `scripts/check_postgres.sh`).
 - `SQLite.LowLevel` C bindings (`1`-based parameter binding, `0`-based column reads).
-- `LeanquillSqlite` runtime checks (NUL rejection in `TEXT` bindings, `INTEGER` `0`/`1` boolean normalization, statement cache lifecycle, foreign key suspension and index recreation around rebuilds, `RawSql` escape hatch).
+- `LeanquillSqlite` runtime checks (NUL rejection in `TEXT` bindings, `INTEGER` `0`/`1` boolean normalization, statement cache lifecycle and eviction, `RawSql` parameter counts, foreign key suspension and index recreation around rebuilds, `RawSql` escape hatch).
 - Agreement between the live SQLite schema and the declared Lean `Schema` (checked at runtime via `verifyTableSchema`, brought in line by `migrateTable`).
 
 ## Migration Semantics

@@ -35,14 +35,15 @@ def emitParamList : List TypedParam → List SqlToken
   | p :: ps => .param p :: .lex (.sym .comma) :: emitParamList ps
 
 /-- Emit a `RawExpr` to `List SqlToken`.
-Every composite expression is parenthesized for LL(1) unambiguity and safe operator precedence. -/
+Every composite expression is parenthesized for LL(1) unambiguity and safe operator precedence.
+This includes `NOT`, which binds more loosely than comparisons, `IS NULL`, and `IN`. -/
 def emitExpr : RawExpr → List SqlToken
   | .col a n => [.lex (.qcol a n)]
   | .param p => [.param p]
   | .bin op l r =>
     [.lex (.sym .lparen)] ++ emitExpr l ++ op.toTokens ++ emitExpr r ++ [.lex (.sym .rparen)]
   | .not e =>
-    [.lex (.kw .not), .lex (.sym .lparen)] ++ emitExpr e ++ [.lex (.sym .rparen)]
+    [.lex (.sym .lparen), .lex (.kw .not)] ++ emitExpr e ++ [.lex (.sym .rparen)]
   | .isNull e =>
     [.lex (.sym .lparen)] ++ emitExpr e ++ [.lex (.kw .is), .lex (.kw .null), .lex (.sym .rparen)]
   | .isNotNull e =>

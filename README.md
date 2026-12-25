@@ -246,12 +246,12 @@ These components sit outside the Lean proofs. The SQLite parts are covered by in
 `LeanquillSqlite` wraps `SQLite.LowLevel` with:
 
 - `Database` (`Std.Mutex`-protected connection) and `Session` (unlocked handle inside `withSession` and `transaction`) for safe sharing across concurrent tasks (such as HTTP handlers).
-- Prepared-statement cache keyed by compiled SQL text, reusing statements via `reset` and `clearBindings`.
+- Prepared-statement cache keyed by compiled SQL text, reusing statements via `reset` and `clearBindings`. It keeps the 256 most recently used statements per connection.
 - Typed execution helpers for `INSERT ... RETURNING`, `ON CONFLICT (...) DO NOTHING`, `ON CONFLICT (...) DO UPDATE SET ...`, `UPDATE ... RETURNING`, `DELETE ... RETURNING`, `CREATE TABLE ... STRICT`, `CREATE INDEX`, and `DROP INDEX`.
 - `Database.enableForeignKeys` to enforce declared foreign keys on the connection.
-- `Database.verifyTableSchema` to validate existing SQLite tables against `Table` definitions using `PRAGMA table_info` and `PRAGMA foreign_key_list`.
+- `Database.verifyTableSchema` to validate existing SQLite tables against `Table` definitions using `PRAGMA table_info`, `PRAGMA index_list`, and `PRAGMA foreign_key_list`. A declared `UNIQUE` column must be backed by a constraint or a unique index.
 - `Database.migrateTable` to bring a live table to its declared schema (see [Schema migrations](#schema-migrations)).
-- `RawSql` (`execRaw` / `queryRaw`) as an explicit escape hatch outside the compiler proof boundary for SQLite syntax not covered by the builder.
+- `RawSql` (`execRaw` / `queryRaw`) as an explicit escape hatch outside the compiler proof boundary for SQLite syntax not covered by the builder. The number of parameters must match the SQL text, because SQLite would read a missing one as `NULL`.
 
 ## Schema migrations
 
@@ -276,7 +276,7 @@ When it replaces a table, `migrateTable` also handles what SQLite would otherwis
 - With foreign keys enforced, SQLite's `DROP TABLE` would apply `ON DELETE` actions to referencing tables. `migrateTable` suspends enforcement, checks for new violations, and turns enforcement back on. SQLite does not allow this inside a transaction, so replacing a referenced table with `Session.migrateTable` inside `Database.transaction` is an error.
 - A view on the table, or a trigger of another table that uses it, makes SQLite reject the rename. Drop it first and create it again afterwards.
 
-SQLite stores `Bool` as `INTEGER`, so a change between `Int64` and `Bool` is not detected. Live tables with other column types, composite keys, multi-column `UNIQUE` constraints, `ON UPDATE` actions, or `ON DELETE SET DEFAULT` are reported as errors. Default values, `CHECK` constraints, and separately created indexes are not compared, and a rebuild drops defaults and `CHECK` constraints because a `Schema` cannot declare them.
+SQLite stores `Bool` as `INTEGER`, so a change between `Int64` and `Bool` is not detected. Live tables with other column types, composite keys, multi-column `UNIQUE` constraints, generated columns, `ON UPDATE` actions, or `ON DELETE SET DEFAULT` are reported as errors. Default values, `CHECK` constraints, and separately created indexes are not compared, and a rebuild drops defaults and `CHECK` constraints because a `Schema` cannot declare them.
 
 ## SQL dialects
 

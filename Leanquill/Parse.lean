@@ -50,10 +50,6 @@ def parseExprAux : Nat → List SqlToken → Option (RawExpr × List SqlToken)
   | _ + 1, .param p :: rest => some (.param p, rest)
   | _ + 1, .lex (.kw .true) :: rest => some (.boolLit true, rest)
   | _ + 1, .lex (.kw .false) :: rest => some (.boolLit false, rest)
-  | fuel + 1, .lex (.kw .not) :: .lex (.sym .lparen) :: rest =>
-    match parseExprAux fuel rest with
-    | some (e, .lex (.sym .rparen) :: rem) => some (.not e, rem)
-    | _ => none
   | fuel + 1, .lex (.kw .coalesce) :: .lex (.sym .lparen) :: rest =>
     match parseExprAux fuel rest with
     | some (l, .lex (.sym .comma) :: rest2) =>
@@ -74,28 +70,33 @@ def parseExprAux : Nat → List SqlToken → Option (RawExpr × List SqlToken)
     closeAgg .min (parseExprAux fuel rest)
   | fuel + 1, .lex (.kw .max) :: .lex (.sym .lparen) :: rest =>
     closeAgg .max (parseExprAux fuel rest)
-  | fuel + 1, .lex (.sym .lparen) :: rest =>
-    match parseExprAux fuel rest with
-    | none => none
-    | some (lhs, afterLhs) =>
-      match afterLhs with
-      | .lex (.kw .is) :: .lex (.kw .null) :: .lex (.sym .rparen) :: rem =>
-        some (.isNull lhs, rem)
-      | .lex (.kw .is) :: .lex (.kw .not) :: .lex (.kw .null) :: .lex (.sym .rparen) :: rem =>
-        some (.isNotNull lhs, rem)
-      | .lex (.kw .in) :: .lex (.sym .lparen) :: rest2 =>
-        match parseParamListAux fuel rest2 with
-        | some (hd, tl, .lex (.sym .rparen) :: .lex (.sym .rparen) :: rem) =>
-          some (.inList lhs hd tl, rem)
-        | _ => none
-      | opTok :: rest2 =>
-        match parseBinOp opTok with
-        | none => none
-        | some op =>
-          match parseExprAux fuel rest2 with
-          | some (rhs, .lex (.sym .rparen) :: rem) => some (.bin op lhs rhs, rem)
+  | fuel + 1, .lex (.sym .lparen) :: tok :: rest =>
+    if tok == .lex (.kw .not) then
+      match parseExprAux fuel rest with
+      | some (e, .lex (.sym .rparen) :: rem) => some (.not e, rem)
+      | _ => none
+    else
+      match parseExprAux fuel (tok :: rest) with
+      | none => none
+      | some (lhs, afterLhs) =>
+        match afterLhs with
+        | .lex (.kw .is) :: .lex (.kw .null) :: .lex (.sym .rparen) :: rem =>
+          some (.isNull lhs, rem)
+        | .lex (.kw .is) :: .lex (.kw .not) :: .lex (.kw .null) :: .lex (.sym .rparen) :: rem =>
+          some (.isNotNull lhs, rem)
+        | .lex (.kw .in) :: .lex (.sym .lparen) :: rest2 =>
+          match parseParamListAux fuel rest2 with
+          | some (hd, tl, .lex (.sym .rparen) :: .lex (.sym .rparen) :: rem) =>
+            some (.inList lhs hd tl, rem)
           | _ => none
-      | [] => none
+        | opTok :: rest2 =>
+          match parseBinOp opTok with
+          | none => none
+          | some op =>
+            match parseExprAux fuel rest2 with
+            | some (rhs, .lex (.sym .rparen) :: rem) => some (.bin op lhs rhs, rem)
+            | _ => none
+        | [] => none
   | _ + 1, _ => none
 
 def parseProjAux (fuel : Nat) (toks : List SqlToken) : Option (RawProj × List SqlToken) :=
@@ -606,13 +607,43 @@ theorem emitExpr_length_pos (e : RawExpr) : 1 ≤ (emitExpr e).length := by
   | countAll => simp [emitExpr]
   | agg _ _ => simp [emitExpr]
 
-/-- No emitted expression starts with `*`, so `COUNT(*)` and `COUNT(e)` are distinguishable. -/
-private theorem emitExpr_head_not_star (e : RawExpr) (rest : List SqlToken) :
-    ∃ tok toks, emitExpr e ++ rest = tok :: toks ∧ (tok == .lex (.sym .star)) = false := by
+/-- No emitted expression starts with `*` or `NOT`, so `COUNT(*)` and `COUNT(e)` are distinguishable,
+and so are `(NOT e)` and the other parenthesized forms. -/
+private theorem emitExpr_head (e : RawExpr) (rest : List SqlToken) :
+    ∃ tok toks, emitExpr e ++ rest = tok :: toks ∧ (tok == .lex (.sym .star)) = false ∧
+      (tok == .lex (.kw .not)) = false := by
   cases e with
-  | boolLit b => cases b <;> exact ⟨_, _, rfl, rfl⟩
-  | agg op _ => cases op <;> exact ⟨_, _, rfl, rfl⟩
-  | _ => exact ⟨_, _, rfl, rfl⟩
+  | boolLit b => cases b <;> exact ⟨_, _, rfl, rfl, rfl⟩
+  | agg op _ => cases op <;> exact ⟨_, _, rfl, rfl, rfl⟩
+  | _ => exact ⟨_, _, rfl, rfl, rfl⟩
+
+/-- An opening parenthesis before an emitted expression starts a postfix or binary form. -/
+private theorem parseExprAux_lparen (e : RawExpr) (rest : List SqlToken) (fuel : Nat) :
+    parseExprAux (fuel + 1) (.lex (.sym .lparen) :: (emitExpr e ++ rest)) =
+    match parseExprAux fuel (emitExpr e ++ rest) with
+    | none => none
+    | some (lhs, afterLhs) =>
+      match afterLhs with
+      | .lex (.kw .is) :: .lex (.kw .null) :: .lex (.sym .rparen) :: rem =>
+        some (.isNull lhs, rem)
+      | .lex (.kw .is) :: .lex (.kw .not) :: .lex (.kw .null) :: .lex (.sym .rparen) :: rem =>
+        some (.isNotNull lhs, rem)
+      | .lex (.kw .in) :: .lex (.sym .lparen) :: rest2 =>
+        match parseParamListAux fuel rest2 with
+        | some (hd, tl, .lex (.sym .rparen) :: .lex (.sym .rparen) :: rem) =>
+          some (.inList lhs hd tl, rem)
+        | _ => none
+      | opTok :: rest2 =>
+        match parseBinOp opTok with
+        | none => none
+        | some op =>
+          match parseExprAux fuel rest2 with
+          | some (rhs, .lex (.sym .rparen) :: rem) => some (.bin op lhs rhs, rem)
+          | _ => none
+      | [] => none := by
+  rcases emitExpr_head e rest with ⟨tok, toks, heq, _, hne⟩
+  rw [heq]
+  simp only [parseExprAux, hne, Bool.false_eq_true, ↓reduceIte]
 
 theorem parseExprAux_emit (e : RawExpr) (rest : List SqlToken) (fuel : Nat)
     (hv : validRawExpr e = true)
@@ -640,7 +671,8 @@ theorem parseExprAux_emit (e : RawExpr) (rest : List SqlToken) (fuel : Nat)
       have hle : (emitExpr e).length ≤ f := by
         simp only [emitExpr, List.length_append, List.length_cons, List.length_nil] at hfuel
         omega
-      simp only [emitExpr, List.append_assoc, List.cons_append, List.nil_append, parseExprAux]
+      simp only [emitExpr, List.append_assoc, List.cons_append, List.nil_append, parseExprAux,
+        beq_self_eq_true, ↓reduceIte]
       rw [ih (.lex (.sym .rparen) :: rest) f hv hle]
   | coalesce l r ihl ihr =>
     cases fuel with
@@ -663,7 +695,8 @@ theorem parseExprAux_emit (e : RawExpr) (rest : List SqlToken) (fuel : Nat)
       have hle : (emitExpr e).length ≤ f := by
         simp only [emitExpr, List.length_append, List.length_cons, List.length_nil] at hfuel
         omega
-      simp only [emitExpr, List.append_assoc, List.cons_append, List.nil_append, parseExprAux]
+      simp only [emitExpr, List.append_assoc, List.cons_append, List.nil_append]
+      rw [parseExprAux_lparen]
       rw [ih (.lex (.kw .is) :: .lex (.kw .null) :: .lex (.sym .rparen) :: rest) f hv hle]
   | isNotNull e ih =>
     cases fuel with
@@ -672,7 +705,8 @@ theorem parseExprAux_emit (e : RawExpr) (rest : List SqlToken) (fuel : Nat)
       have hle : (emitExpr e).length ≤ f := by
         simp only [emitExpr, List.length_append, List.length_cons, List.length_nil] at hfuel
         omega
-      simp only [emitExpr, List.append_assoc, List.cons_append, List.nil_append, parseExprAux]
+      simp only [emitExpr, List.append_assoc, List.cons_append, List.nil_append]
+      rw [parseExprAux_lparen]
       rw [ih (.lex (.kw .is) :: .lex (.kw .not) :: .lex (.kw .null) :: .lex (.sym .rparen) :: rest) f hv hle]
   | inList e hd tl ih =>
     cases fuel with
@@ -684,7 +718,8 @@ theorem parseExprAux_emit (e : RawExpr) (rest : List SqlToken) (fuel : Nat)
       have hlp : (emitParamList (hd :: tl)).length ≤ f := by
         simp only [emitExpr, List.length_append, List.length_cons, List.length_nil] at hfuel
         omega
-      simp only [emitExpr, List.append_assoc, List.cons_append, List.nil_append, parseExprAux]
+      simp only [emitExpr, List.append_assoc, List.cons_append, List.nil_append]
+      rw [parseExprAux_lparen]
       rw [ih (.lex (.kw .in) :: .lex (.sym .lparen) :: (emitParamList (hd :: tl) ++ .lex (.sym .rparen) :: .lex (.sym .rparen) :: rest)) f hv hle]
       simp only [parseParamListAux_emit hd tl (.lex (.sym .rparen) :: .lex (.sym .rparen) :: rest) f (by simp) hlp]
   | bin op l r ihl ihr =>
@@ -697,7 +732,8 @@ theorem parseExprAux_emit (e : RawExpr) (rest : List SqlToken) (fuel : Nat)
       have hlr : (emitExpr r).length ≤ f := by
         cases op <;> simp only [emitExpr, BinOp.toTokens, List.length_append, List.length_cons, List.length_nil] at hfuel <;> omega
       cases op <;>
-        (simp only [emitExpr, BinOp.toTokens, List.append_assoc, List.cons_append, List.nil_append, parseExprAux];
+        (simp only [emitExpr, BinOp.toTokens, List.append_assoc, List.cons_append, List.nil_append];
+         rw [parseExprAux_lparen];
          rw [ihl _ f hv.1 hll];
          simp only [parseBinOp, ihr _ f hv.2 hlr])
 
@@ -716,7 +752,7 @@ theorem parseExprAux_emit (e : RawExpr) (rest : List SqlToken) (fuel : Nat)
       have hih := ih (.lex (.sym .rparen) :: rest) f hv.1 hle
       cases op with
       | count =>
-        rcases emitExpr_head_not_star e (.lex (.sym .rparen) :: rest) with ⟨tok, toks, heq, hne⟩
+        rcases emitExpr_head e (.lex (.sym .rparen) :: rest) with ⟨tok, toks, heq, hne, _⟩
         simp only [emitExpr, AggOp.toKw, List.append_assoc, List.cons_append, List.nil_append]
         rw [heq] at hih ⊢
         simp only [parseExprAux, hne, Bool.false_eq_true, ↓reduceIte, hih, closeAgg]

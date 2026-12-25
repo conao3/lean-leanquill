@@ -668,6 +668,84 @@ private def testMigrationPlanner : IO Unit := do
   for op in invalidRebuilds do
     expect (!(compileMigrationOp op).isOk) s!"Invalid rebuild must be rejected: {repr op}"
 
+-- `NOT` binds more loosely than `IS NULL`, comparisons, and `IN`, so it needs its own parentheses
+private def testNotPrecedence : IO Unit := do
+  let flags : Table "flags" [.int "id" .primaryKey, .nullBool "a"] := {}
+  let nested :=
+    fromTable flags
+      |>.orderBy (fun r => r.col "flags" "id")
+      |>.select (fun r =>
+        let notA := Expr.not (r.col "flags" "a")
+        .cons "isNull" (.isNull notA)
+          (.cons "isNotNull" (.isNotNull notA)
+            (.cons "less" (notA <. false)
+              (.cons "among" (.inList notA true [])
+                (.single "right" (Expr.boolLit true ==. notA))))))
+  let column := "\"flags\".\"a\""
+  for d in [Dialect.sqlite, .postgres] do
+    lexRoundTrip d nested.toRaw "NOT"
+    let p (n : Nat) := s!"{d.placeholder}{n}"
+    expectSql (nested.compileFor d)
+      s!"SELECT ((NOT {column}) IS NULL) AS \"isNull\", ((NOT {column}) IS NOT NULL) AS \"isNotNull\", ((NOT {column}) < {p 1}) AS \"less\", ((NOT {column}) IN ({p 2})) AS \"among\", (TRUE = (NOT {column})) AS \"right\" FROM \"flags\" AS \"flags\" ORDER BY \"flags\".\"id\" ASC"
+  let db ← Database.openMemory
+  db.createTable (createTable flags)
+  for a in [some true, some false, none] do
+    let _ ← db.execInsert (insertInto flags |>.col "a" a |>.build)
+  let rows : List (Bool × Bool × Option Bool × Option Bool × Option Bool × Unit) ← db.query nested
+  expect (rows ==
+    [ (false, true, some false, some false, some false, ())
+    , (false, true, some false, some true, some true, ())
+    , (true, false, none, none, none, ()) ]) s!"NOT precedence mismatch: {repr rows}"
+
+private def testDriverChecks : IO Unit := do
+  let db ← Database.openMemory
+
+  -- SQLite reads an unbound parameter as NULL, so a wrong parameter count must be an error
+  let two (params : List SqlValue) := db.queryRaw { sql := "SELECT ?1, ?2", params } [.nullInt "a", .nullInt "b"]
+  expect ((← two [.int 1, .int 2]).length == 1) "Matching parameter count"
+  expectThrows (two [.int 1]) "Missing raw parameter in a query"
+  expectThrows (two [.int 1, .int 2, .int 3]) "Extra raw parameter in a query"
+  let _ ← db.execRaw { sql := "CREATE TABLE raw (a INTEGER) STRICT" }
+  expectThrows (db.execRaw { sql := "INSERT INTO raw VALUES (?1)" }) "Missing raw parameter in a statement"
+  let rawRows : List (Int64 × Unit) ← db.queryRaw { sql := "SELECT COUNT(*) FROM raw" } [.int "n"]
+  expect (rawRows == [(0, ())]) "A rejected raw statement must not run"
+
+  -- TEXT cells are read by length, not up to the first NUL byte
+  let texts : List (String × String × Unit) ← db.queryRaw
+    { sql := "SELECT 'a' || char(0) || 'b', ''" } [.text "s", .text "empty"]
+  expect (texts == [(String.ofList ['a', Char.ofNat 0, 'b'], "", ())]) "TEXT with a NUL byte must not be truncated"
+  expectThrows (db.queryRaw { sql := "SELECT CAST(x'ff' AS TEXT)" } [.text "s"]) "TEXT that is not UTF-8"
+
+  -- The statement cache is bounded and evicts the least recently used statement
+  db.createTable (createTable items)
+  let page (n : Nat) := fromTable items |>.limit n |>.selectAll
+  for n in List.range (maxCachedStatements + 10) do
+    let _ ← db.query (page (n + 1))
+    let _ ← db.query (page 0)
+  let full ← db.cacheStats
+  expect (full.entries == maxCachedStatements) s!"Cache size: {full.entries}"
+  let _ ← db.query (page 0)
+  let _ ← db.query (page (maxCachedStatements + 10))
+  expect ((← db.cacheStats).hits == full.hits + 2) "Recently used statements stay cached"
+  let _ ← db.query (page 1)
+  expect ((← db.cacheStats) == { entries := maxCachedStatements, hits := full.hits + 2 }) "Old statements are evicted"
+
+private def testSchemaVerification : IO Unit := do
+  let db ← Database.openMemory
+  let keyed : Table "keyed" [.int "id" .primaryKey, .text "code" .unique] := {}
+  let verify : IO Bool := return (← db.verifyTableSchema keyed).isOk
+  -- INTEGER PRIMARY KEY never stores NULL, so verification and migration both accept it without NOT NULL
+  let _ ← db.execRaw { sql := "CREATE TABLE keyed (id INTEGER PRIMARY KEY, code TEXT NOT NULL) STRICT" }
+  expect (!(← verify)) "A missing UNIQUE must be reported"
+  let _ ← db.execRaw { sql := "CREATE UNIQUE INDEX partial_code ON keyed (code) WHERE id > 1" }
+  expect (!(← verify)) "A partial index does not make a column UNIQUE"
+  db.createIndex (createIndex keyed "keyed_code" ["code"] (unique := true))
+  expect (← verify) "A unique index backs a UNIQUE column"
+  let _ ← db.execRaw { sql := "DROP TABLE keyed" }
+  let _ ← db.execRaw { sql := "CREATE TABLE keyed (id INTEGER PRIMARY KEY, code TEXT UNIQUE NOT NULL) STRICT" }
+  expect (← verify) "A UNIQUE constraint backs a UNIQUE column"
+  expect ((← db.planTableMigration keyed) == []) "Verification and migration must agree"
+
 private def testMigrationExecution : IO Unit := do
   let db ← Database.openMemory
   expect ((← db.inspectTableSchema "items") == none) "Missing table must inspect as none"
@@ -736,7 +814,8 @@ private def testMigrationExecution : IO Unit := do
   for (name, ddl) in
       [ ("composite", "CREATE TABLE composite (a INTEGER, b INTEGER, PRIMARY KEY (a, b)) STRICT")
       , ("multi", "CREATE TABLE multi (a INTEGER, b INTEGER, UNIQUE (a, b)) STRICT")
-      , ("floats", "CREATE TABLE floats (a REAL) STRICT") ] do
+      , ("floats", "CREATE TABLE floats (a REAL) STRICT")
+      , ("generated", "CREATE TABLE generated (a INTEGER, b INTEGER AS (a + 1)) STRICT") ] do
     let _ ← db.execRaw { sql := ddl }
     expectThrows (db.inspectTableSchema name) s!"Unsupported live table: {name}"
 
@@ -1027,7 +1106,10 @@ def main : IO Unit := do
   testAggregateValidity
   testMigrationPlanner
   testForeignKeyAndIndexSql
+  testNotPrecedence
   testSqliteExecution
+  testDriverChecks
+  testSchemaVerification
   testAggregateExecution
   testMigrationExecution
   testForeignKeyAndIndexExecution
