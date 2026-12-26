@@ -1,0 +1,63 @@
+{
+  "stage1_commit": "520e19c46d1608cb49f94c054a15be4878d1cc24",
+  "base": "6253abac47c1a21c889e449570a9be9a8633dee0",
+  "counts": {
+    "survived": 6,
+    "disproved": 1,
+    "vetoed": 0
+  },
+  "findings": [
+    {
+      "id": "F1",
+      "title": "Foreign key counts hide a new violation",
+      "location": "LeanquillSqlite/Exec.lean:466-469,512-548",
+      "verdict": "survived",
+      "evidence": "Moving the reference from a to b on c rows (2,1) and (1,2) with only p(1) changed foreign_key_check from (c,1,p,0) to (c,2,p,0). Both counts were one. The immediate transaction committed and restoring enforcement left row 2 invalid. TestMain.lean:1100-1104 covers a count increase. The guarantee at Exec.lean:562-565 also covers this swap. Require rollback when a new violation replaces an old one."
+    },
+    {
+      "id": "F2",
+      "title": "A TEMP trigger stops firing",
+      "location": "LeanquillSqlite/Exec.lean:473-478,529-538",
+      "verdict": "survived",
+      "evidence": "A TEMP AFTER INSERT trigger on main.t logged a=1 before reordering a,b to b,a. The sqlite_schema query returned no objects. After replacement sqlite_temp_schema lacked the trigger and inserting a=3 left the log at [1]. The persistent trigger in TestMain.lean:1030-1060 exercises a different catalog. Preserve connection-local scope and behavior or refuse before dropping the table."
+    },
+    {
+      "id": "F3",
+      "title": "Rollback test accepts an early exception",
+      "location": "TestMain.lean:57-65,324-337 and LeanquillSqlite/Conn.lean:64-83",
+      "verdict": "survived",
+      "evidence": "Static counterexample. An exception before tx.execInsert reaches the same catch in Session.transaction and is rethrown. expectThrows accepts it and TX-ROLLBACK is absent even if rollback did nothing. The separate commit case uses another SKU. This is a false positive in the test, with no demonstrated defect in transaction handling. Check visibility through tx, require the exact forced error outside the callback and keep the absence check."
+    },
+    {
+      "id": "F4",
+      "title": "Migration can leave incompatible storage",
+      "location": "LeanquillSqlite/Exec.lean:375-381,413-450,544-548",
+      "verdict": "survived",
+      "evidence": "For ordinary t(a INTEGER NOT NULL,b INTEGER NOT NULL), table_info matched the declaration, table_list.strict was zero and inserting ('bad',1) stored text in a. Inspection omits strictness. Equal normalized columns give [] and skip re-planning. Verification rejects this same table, as expected by TestMain.lean:769. The discrepancy affects typed reads even though the column planner is correct. Detect it at the migration boundary without weakening verification or changing general inspection."
+    },
+    {
+      "id": "F5",
+      "title": "TEMP rows persist across connections",
+      "location": "Leanquill/Migrate.lean:185-190 and LeanquillSqlite/Exec.lean:413-417,531-548",
+      "verdict": "survived",
+      "evidence": "In a fresh file, table_list(t) showed only temp.t with STRICT enabled. Reordering a,b to b,a created leanquill_rebuild_t in main. The unqualified SELECT and DROP resolved to temp.t. After rename, commit, close and reopen, SELECT a,b FROM main.t returned (41,42). TestMain.lean:1043-1053 checks values and schema but misses lifetime. Preserve the original database or refuse before copying. Check again on a new connection."
+    }
+  ],
+  "opportunities": [
+    {
+      "id": "P1",
+      "title": "Long SQLite slot lists render faster",
+      "location": "Leanquill/Token.lean:580-595 and .theo-slop/10wh.md",
+      "verdict": "survived",
+      "evidence": "Recomputed A/B from each set of 12 native pairs excluding warmup. The loaded median and third smallest ratio were 12.108x and 7.696x. After compilation they were 5.819x and 5.525x. All 12 quiet pairs cleared 1.5x. Forward rendering emits each piece once with the same adjacent needsSpace decision, avoiding repeated suffix copies. The harness compares bytes on 6,000 SQLite slots. Fixed AB order limits inference. Accept only this workload. Keep the public equations used by LexProof.lean and audit/Audit/Token.lean. Require proved equivalence for both dialects before using an optimized implementation in Compile.lean or Migrate.lean."
+    },
+    {
+      "id": "CI1",
+      "title": "Skip a repeated Lake invocation",
+      "location": "Makefile (check, keel, build, check-postgres), scripts/check_postgres.sh:14 and .github/workflows/ci.yml",
+      "verdict": "disproved",
+      "evidence": "The serial check already builds Leanquill through keel. The seven warm samples have median 0.464108645 s and maximum 0.548420758 s. This falls below the one-second floor. Keep standalone setup and the independent offline nix build. No measured cache win or workflow edit."
+    }
+  ],
+  "workflow_actions_lock_needed": false
+}
