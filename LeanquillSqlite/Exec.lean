@@ -1,4 +1,5 @@
 import LeanquillSqlite.Conn
+import Std.Data.HashSet
 
 namespace LeanquillSqlite
 
@@ -337,6 +338,14 @@ private def enforcedUniqueColumns (sess : Session) (tableName : String) : IO (Li
     | [col] => some col
     | _ => none
 
+private def tableFlags (sess : Session) (name : String) : IO (List (String × Bool)) :=
+  pragmaRows sess ("PRAGMA table_list(" ++ quoteIdent name ++ ")") fun row => do
+    return (← row.columnText 0, (← row.columnInt64 5) == 1)
+
+-- Unqualified SQLite names resolve to temp before main. Fail closed for ambiguous attachments.
+private def resolvedStrict (flags : List (String × Bool)) : Bool :=
+  (flags.lookup "temp" <|> flags.lookup "main").getD (flags.all (·.2) && !flags.isEmpty)
+
 /-- Verify at startup that a live STRICT SQLite table matches a declared `Table` schema via `PRAGMA table_info`,
 `PRAGMA index_list`, and `PRAGMA foreign_key_list`. A declared `UNIQUE` column may be backed by a
 constraint or by a separate unique index. Undeclared `UNIQUE` constraints are not reported. An
@@ -372,10 +381,7 @@ def verifyTableSchema {name : String} {s : Schema} (sess : Session) (_t : Table 
       let expPk := exp.constraint == .primaryKey
       if apk != expPk then
         return .error s!"Table '{name}.{aname}' PRIMARY KEY mismatch: expected {expPk}, found {apk}"
-    let flags ← pragmaRows sess ("PRAGMA table_list(" ++ quoteIdent name ++ ")") fun row => do
-      return (← row.columnText 0, (← row.columnInt64 5) == 1)
-    -- Unqualified SQLite names resolve to temp before main. Fail closed for ambiguous attachments.
-    let strict := (flags.lookup "temp" <|> flags.lookup "main").getD (flags.all (·.2) && !flags.isEmpty)
+    let strict := resolvedStrict (← sess.tableFlags name)
     let uniques ← sess.enforcedUniqueColumns name
     unless s.storageMatches strict uniques do
       if !strict then return .error s!"Table '{name}' is not STRICT"
@@ -462,15 +468,25 @@ private def referencingTables (sess : Session) (tableName : String) : IO (List S
     let targets ← pragmaRows sess ("PRAGMA foreign_key_list(" ++ quoteIdent table ++ ")") (·.columnText 2)
     return targets.any (·.toLower == tableName.toLower)
 
-/-- Number of rows violating a foreign key in the given tables. -/
-private def foreignKeyViolations (sess : Session) (tables : List String) : IO Nat := do
-  let counts ← tables.mapM fun table =>
-    pragmaRows sess ("PRAGMA foreign_key_check(" ++ quoteIdent table ++ ")") fun _ => pure ()
-  return (counts.map (·.length)).sum
+-- Compare the full foreign_key_check records. A count can hide one broken row
+-- replacing another. WITHOUT ROWID tables have no row identity to compare.
+private def foreignKeyViolations (sess : Session) (tables : List String) :
+    IO (List (String × Option Int64 × String × Int64)) := do
+  let rows ← tables.mapM fun table =>
+    pragmaRows sess ("PRAGMA foreign_key_check(" ++ quoteIdent table ++ ")") fun stmt => do
+      let rowId ← match ← stmt.columnType 1 with
+        | .null => pure none
+        | _ => some <$> stmt.columnInt64 1
+      return (← stmt.columnText 0, rowId, ← stmt.columnText 2, ← stmt.columnInt64 3)
+  return rows.flatten
 
 /-- Separately created indexes and triggers of a table as `(name, sql)`, with triggers last. SQLite
 drops them together with the table. -/
 private def dependentObjects (sess : Session) (tableName : String) : IO (List (String × String)) := do
+  let targets ← pragmaRows sess "SELECT tbl_name FROM sqlite_temp_schema WHERE type = 'trigger'"
+    (·.columnText 0)
+  if targets.any (·.toLower == tableName.toLower) then
+    throw (.userError s!"Cannot replace table '{tableName}' with TEMP triggers")
   let rows ← pragmaRows sess
     "SELECT tbl_name, name, sql FROM sqlite_schema WHERE type IN ('index', 'trigger') AND sql IS NOT NULL ORDER BY type"
     fun stmt => return (← stmt.columnText 0, ← stmt.columnText 1, ← stmt.columnText 2)
@@ -517,6 +533,10 @@ private def migrateTableIn {name : String} {s : Schema} (sess : Session) (t : Ta
     let dropsTable := ops.any fun
       | .recreateTable _ _ | .rebuildTable _ _ _ _ _ => true
       | _ => false
+    if dropsTable then
+      -- Replacement DDL creates a persistent table, even when the source is temporary.
+      if ((← sess.tableFlags name).lookup "temp").isSome then
+        throw (.userError s!"Cannot replace TEMP table '{name}'")
     let children ← if dropsTable then sess.referencingTables name else pure []
     if !children.isEmpty && (← sess.foreignKeysEnabled) then
       throw (.userError s!"Cannot rebuild table '{name}' inside a transaction while foreign keys are enforced: dropping it would apply ON DELETE actions to {children}")
@@ -524,8 +544,8 @@ private def migrateTableIn {name : String} {s : Schema} (sess : Session) (t : Ta
     -- remaining after the migration is reported in that case.
     let related := name :: children.filter (·.toLower != name.toLower)
     let before ← if suspended && dropsTable then
-        try sess.foreignKeyViolations related catch _ => pure 0
-      else pure 0
+        try sess.foreignKeyViolations related catch _ => pure []
+      else pure []
     let objects ← if dropsTable then sess.dependentObjects name else pure []
     let indexes ← objects.mapM fun (object, _) => sess.indexColumns object
     for op in ops do
@@ -538,12 +558,16 @@ private def migrateTableIn {name : String} {s : Schema} (sess : Session) (t : Ta
         throw (.userError s!"Index '{object}' uses a column that is missing from the declared schema of '{name}'. Drop the index first")
     if suspended && dropsTable then
       let after ← sess.foreignKeyViolations related
-      if after > before then
-        throw (.userError s!"Migrating table '{name}' would leave {after} rows violating a foreign key")
+      let known := Std.HashSet.ofList before
+      if after.any (fun v => v.2.1.isNone || !known.contains v) then
+        throw (.userError s!"Migrating table '{name}' would leave a new or unidentifiable foreign key violation")
     if !ops.isEmpty then
       let remaining ← sess.planTableMigration t
       if !remaining.isEmpty then
         throw (.userError s!"Table '{name}' does not match its declared schema after migration: {repr remaining}")
+    -- Column planning alone cannot distinguish ordinary tables from STRICT tables.
+    unless resolvedStrict (← sess.tableFlags name) do
+      throw (.userError s!"Table '{name}' is not STRICT")
     exec "RELEASE leanquill_migrate"
     return ops
   catch err =>
@@ -557,10 +581,12 @@ private def migrateTableIn {name : String} {s : Schema} (sess : Session) (t : Ta
 
 A plan that discards data (`isDestructiveMigration`) is rejected before any statement runs unless
 `allowDestructive := true`. All statements run inside a savepoint, so a failure restores the
-previous schema and rows. This also works inside `Database.transaction`.
+previous schema and rows. This also works inside `Database.transaction`. The resulting table must
+be STRICT, even when the column plan is empty.
 
 A plan that replaces the table (`rebuildTable` or `recreateTable`) also recreates its separately
-created indexes and triggers. While it runs, foreign key enforcement is suspended, and the
+created indexes and triggers. Replacement of TEMP tables or tables with TEMP triggers is refused.
+While it runs, foreign key enforcement is suspended, and the
 migration fails if it would leave new violations. SQLite cannot suspend enforcement inside a
 transaction, so replacing a table that other tables reference is refused there. -/
 def migrateTable {name : String} {s : Schema} (sess : Session) (t : Table name s)

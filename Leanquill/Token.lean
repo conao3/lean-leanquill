@@ -594,6 +594,30 @@ def renderPiecesWith (d : Dialect) : List SqlPiece → String
   | p :: q :: rest =>
     p.renderWith d ++ (if needsSpace p q then " " else "") ++ renderPiecesWith d (q :: rest)
 
+-- Grow a single prefix instead of copying the rendered suffix at each step.
+private def renderInto (d : Dialect) (acc : String) : List SqlPiece → String
+  | [] => acc
+  | [p] => acc ++ p.renderWith d
+  | p :: q :: rest =>
+    renderInto d (acc ++ p.renderWith d ++ (if needsSpace p q then " " else "")) (q :: rest)
+
+private theorem renderInto_eq (d : Dialect) (acc : String) (ps : List SqlPiece) :
+    renderInto d acc ps = acc ++ renderPiecesWith d ps := by
+  induction ps generalizing acc with
+  | nil => simp [renderInto, renderPiecesWith]
+  | cons p ps ih =>
+    cases ps with
+    | nil => rfl
+    | cons q rest =>
+      rw [renderInto, ih, renderPiecesWith]
+      simp only [String.append_assoc]
+
+private def renderForward (d : Dialect) := renderInto d ""
+
+@[csimp] private theorem renderPiecesWith_eq : @renderPiecesWith = @renderForward := by
+  funext d ps
+  simp [renderForward, renderInto_eq]
+
 /-- Render a piece list to SQLite SQL text. -/
 def renderPieces : List SqlPiece → String :=
   renderPiecesWith .sqlite

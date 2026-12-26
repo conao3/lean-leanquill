@@ -321,18 +321,25 @@ private def testSqliteExecution : IO Unit := do
     "STRICT table must reject TEXT in INTEGER column"
 
   -- 10. Transactions: rollback on error, commit on success
-  expectThrows (db.transaction fun tx => do
-    let _ ← tx.execInsert
-      (insertInto items
-        |>.col "sku" "TX-ROLLBACK"
-        |>.col "name" "RolledBack"
-        |>.col "quantity" (1 : Int64)
-        |>.col "active" true
-        |>.build)
-    throw (.userError "force rollback") : IO Unit) "Transaction rollback should propagate error"
+  let rollbackQuery :=
+    fromTable items |>.where' (fun r => r.col "items" "sku" ==. "TX-ROLLBACK") |>.selectAll
+  try
+    db.transaction fun tx => do
+      let _ ← tx.execInsert
+        (insertInto items
+          |>.col "sku" "TX-ROLLBACK"
+          |>.col "name" "RolledBack"
+          |>.col "quantity" (1 : Int64)
+          |>.col "active" true
+          |>.build)
+      let pending : Option Item ← tx.queryOneAs rollbackQuery
+      expect pending.isSome "Inserted row must be visible before rollback"
+      throw (.userError "force rollback")
+    throw (.userError "Transaction swallowed the rollback error")
+  catch err =>
+    unless err matches .userError "force rollback" do throw err
 
-  let afterRb : Option Item ← db.queryOneAs
-    (fromTable items |>.where' (fun r => r.col "items" "sku" ==. "TX-ROLLBACK") |>.selectAll)
+  let afterRb : Option Item ← db.queryOneAs rollbackQuery
   expect (afterRb.isNone) "Rolled-back row must not exist"
 
   db.transaction fun tx => do
@@ -767,6 +774,8 @@ private def testSchemaVerification : IO Unit := do
   let _ ← db.execRaw { sql := "CREATE TABLE keyed (id INTEGER PRIMARY KEY, code TEXT UNIQUE NOT NULL)" }
   let called ← IO.mkRef false
   expectThrows (db.withVerifiedTable keyed fun _ => called.set true) "Non-STRICT table"
+  expect ((← db.planTableMigration keyed).isEmpty) "Non-STRICT columns already match"
+  expectThrows (db.migrateTable keyed) "Migration must reject non-STRICT storage"
   expect (!(← called.get)) "Failed verification must prevent execution"
   let _ ← db.execRaw { sql := "DROP TABLE keyed" }
   -- INTEGER PRIMARY KEY never stores NULL, so verification and migration both accept it without NOT NULL
@@ -1014,6 +1023,38 @@ private def testForeignKeyAndIndexExecution : IO Unit := do
     let _ ← db.execRaw { sql := ddl }
     expectThrows (db.inspectTableSchema name) s!"Unsupported foreign key: {name}"
 
+private def testRebuildGuards : IO Unit := do
+  let db ← Database.openMemory
+  let _ ← db.execRaw { sql := "CREATE TABLE p (id INTEGER PRIMARY KEY) STRICT" }
+  let _ ← db.execRaw { sql := "INSERT INTO p VALUES (1)" }
+  let _ ← db.execRaw { sql := "CREATE TABLE c (a INTEGER NOT NULL REFERENCES p(id), b INTEGER NOT NULL) STRICT" }
+  let _ ← db.execRaw { sql := "INSERT INTO c VALUES (2,1), (1,2)" }
+  db.enableForeignKeys
+  let old : Table "c" [.int "a" .none (some { table := "p", column := "id" }), .int "b"] := {}
+  let moved : Table "c" [.int "a", .int "b" .none (some { table := "p", column := "id" })] := {}
+  expectThrows (db.migrateTable moved) "A violation on row 2 cannot replace one on row 1"
+  expect ((← db.verifyTableSchema old).isOk) "Failed migration must restore the old reference"
+  expect (← db.foreignKeysEnabled) "Restore enforcement after a violation swap"
+
+  let target : Table "t" [.int "b", .int "a"] := {}
+  let _ ← db.execRaw { sql := "CREATE TABLE t (a INTEGER NOT NULL, b INTEGER NOT NULL) STRICT" }
+  let _ ← db.execRaw { sql := "CREATE TEMP TABLE log (n INTEGER)" }
+  let _ ← db.execRaw { sql := "CREATE TEMP TRIGGER record_a AFTER INSERT ON main.t BEGIN INSERT INTO log VALUES (NEW.a); END" }
+  expectThrows (db.migrateTable target) "Rebuild must not discard a TEMP trigger"
+  let _ ← db.execRaw { sql := "INSERT INTO t (a,b) VALUES (3,4)" }
+  let logged : List (Int64 × Unit) ← db.queryRaw { sql := "SELECT n FROM log" } [.int "n"]
+  expect (logged == [(3, ())]) "TEMP trigger must still fire"
+
+  IO.FS.withTempFile fun _ path => do
+    let localDb ← Database.openFile path
+    let _ ← localDb.execRaw { sql := "CREATE TEMP TABLE t (a INTEGER NOT NULL, b INTEGER NOT NULL) STRICT" }
+    let _ ← localDb.execRaw { sql := "INSERT INTO t VALUES (41,42)" }
+    expectThrows (localDb.migrateTable target) "Rebuild must not persist TEMP rows"
+    let rows : List (Int64 × Int64 × Unit) ← localDb.queryRaw { sql := "SELECT a,b FROM temp.t" } [.int "a", .int "b"]
+    expect (rows == [(41, 42, ())]) "Refusal must keep TEMP rows"
+    let reopened ← Database.openFile path
+    expect ((← reopened.inspectTableSchema "t").isNone) "No persistent copy on another connection"
+
 private def testRebuildExecution : IO Unit := do
   let db ← Database.openMemory
   db.enableForeignKeys
@@ -1153,5 +1194,6 @@ def main : IO Unit := do
   testAggregateExecution
   testMigrationExecution
   testForeignKeyAndIndexExecution
+  testRebuildGuards
   testRebuildExecution
   IO.println "All leanquill unit and SQLite integration tests passed."
