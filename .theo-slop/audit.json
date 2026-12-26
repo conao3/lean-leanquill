@@ -40,6 +40,16 @@
       "evidence": "Create t(a INTEGER NOT NULL,b INTEGER NOT NULL) without STRICT. For Table \"t\" [.int \"a\", .int \"b\"], db.migrateTable returns [] and db.verifyTableSchema immediately returns an error that t is not STRICT.",
       "impact": "Inspection compares column metadata without table_list.strict. A successful migration can leave a table accepting TEXT in an INTEGER column.",
       "verification": "Decide whether migration should reject non-STRICT input or plan a checked rebuild. Verify a successful migration meets the verifier storage requirement."
+    },
+    {
+      "id": "F5",
+      "category": "correctness",
+      "severity": "high",
+      "location": "LeanquillSqlite/Exec.lean:413-417,446-450,531-534 and Leanquill/Migrate.lean:185-190",
+      "title": "A rebuild moves a TEMP table into main",
+      "evidence": "With no main.t, create TEMP TABLE t(a INTEGER NOT NULL,b INTEGER NOT NULL) STRICT and insert (41,42). Migrate to b,a. The count of t in main.sqlite_schema changes from 0 to 1 and SELECT a FROM main.t returns 41.",
+      "impact": "Inspection resolves the temporary table. The unqualified CREATE TABLE for the copy targets main. On a file-backed connection this can persist data intended to last only for the session.",
+      "verification": "Repeat on a fresh file, close and reopen. Require no main.t and either a retained TEMP table during the session or an explicit refusal before copying. The native probe used an in-memory database."
     }
   ]
 }
