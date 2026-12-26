@@ -1,0 +1,45 @@
+{
+  "base": "6253abac47c1a21c889e449570a9be9a8633dee0",
+  "findings": [
+    {
+      "id": "F1",
+      "category": "correctness",
+      "severity": "high",
+      "location": "LeanquillSqlite/Exec.lean:466-469,525-543",
+      "title": "A repaired foreign key can mask a new orphan",
+      "evidence": "With enforcement initially off, create p(id INTEGER PRIMARY KEY) containing 1 and c(a INTEGER NOT NULL REFERENCES p(id), b INTEGER NOT NULL) containing (2,1),(1,2), both STRICT. Enable enforcement and migrate c to move the reference from a to b. The rebuild succeeds. pragma_foreign_key_check reports rowid 1 before and rowid 2 afterwards.",
+      "impact": "The total stays at one. The after > before guard accepts a newly broken relationship despite README.md:278.",
+      "verification": "Require rollback in this fixture. Compare violation identities including the relationship, or conservatively refuse replacement with outstanding violations."
+    },
+    {
+      "id": "F2",
+      "category": "correctness",
+      "severity": "medium",
+      "location": "LeanquillSqlite/Exec.lean:473-478,529-538",
+      "title": "Rebuilding a main table loses its TEMP trigger",
+      "evidence": "Create main.t(a INTEGER NOT NULL,b INTEGER NOT NULL), then CREATE TEMP TRIGGER tr AFTER INSERT ON main.t BEGIN SELECT 1; END. Migrate to column order b,a. The count for tr in sqlite_temp_schema goes from 1 to 0.",
+      "impact": "dependentObjects reads only sqlite_schema. The connection silently loses trigger behavior on a successful rebuild, contrary to README.md:277.",
+      "verification": "Check the trigger still fires on a later insert or reject the rebuild before dropping t. Preserve TEMP scope if recreating it."
+    },
+    {
+      "id": "F3",
+      "category": "test gap",
+      "severity": "medium",
+      "location": "TestMain.lean:57-65,324-337",
+      "title": "Rollback test accepts failure before any write",
+      "evidence": "expectThrows catches every IO error. Replace the transaction callback with an immediate userError in a disposable copy. It still throws and the subsequent query still finds no TX-ROLLBACK row.",
+      "impact": "The assertions can pass without exercising rollback of a completed insert.",
+      "verification": "Require the specific force rollback error and check the inserted row is visible to tx before raising it. Keep the post-transaction absence assertion."
+    },
+    {
+      "id": "F4",
+      "category": "schema consistency",
+      "severity": "medium",
+      "location": "LeanquillSqlite/Exec.lean:375-381,413-450",
+      "title": "Migration treats a non-STRICT table as current",
+      "evidence": "Create t(a INTEGER NOT NULL,b INTEGER NOT NULL) without STRICT. For Table \"t\" [.int \"a\", .int \"b\"], db.migrateTable returns [] and db.verifyTableSchema immediately returns an error that t is not STRICT.",
+      "impact": "Inspection compares column metadata without table_list.strict. A successful migration can leave a table accepting TEXT in an INTEGER column.",
+      "verification": "Decide whether migration should reject non-STRICT input or plan a checked rebuild. Verify a successful migration meets the verifier storage requirement."
+    }
+  ]
+}

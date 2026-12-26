@@ -1,0 +1,43 @@
+{
+  "base": "6253abac47c1a21c889e449570a9be9a8633dee0",
+  "platform": "x86_64 Linux",
+  "lean": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
+  "build": "lake build leanquill_test",
+  "command": ".lake/build/bin/leanquill_test",
+  "clock": "perf_counter_ns including process launch and captured output, excluding build",
+  "wall_ns": [
+    341249858,
+    430649111,
+    423183426,
+    301094418,
+    304360555,
+    336107647,
+    297389240,
+    414784270,
+    593636992,
+    532856251
+  ],
+  "median_ns": 378017064.0,
+  "groups_per_run": 15,
+  "groups": [
+    "testPureCompiler",
+    "testQuillRow",
+    "testPostgresDialect",
+    "testAggregateValidity",
+    "testMigrationPlanner",
+    "testForeignKeyAndIndexSql",
+    "testRenderedExpressions",
+    "testNotPrecedence",
+    "testSqliteExecution",
+    "testDriverChecks",
+    "testSchemaVerification",
+    "testAggregateExecution",
+    "testMigrationExecution",
+    "testForeignKeyAndIndexExecution",
+    "testRebuildExecution"
+  ],
+  "passed_runs": 10,
+  "failed_runs": 0,
+  "observed_flakes": 0,
+  "scope": "TestMain.main groups, including PostgreSQL dialect compilation. No live PostgreSQL server."
+}
