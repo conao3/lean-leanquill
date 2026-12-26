@@ -668,6 +668,30 @@ private def testMigrationPlanner : IO Unit := do
   for op in invalidRebuilds do
     expect (!(compileMigrationOp op).isOk) s!"Invalid rebuild must be rejected: {repr op}"
 
+private def testRenderedExpressions : IO Unit := do
+  let p : TypedParam := ⟨.int, .int 8⟩
+  let x := RawExpr.param p
+  let a := RawExpr.boolLit true
+  let b := RawExpr.boolLit false
+  for d in [Dialect.sqlite, .postgres] do
+    let slot (n : Nat) := s!"{d.placeholder}{n}"
+    let cases : List (RawExpr × String) :=
+      [ (.bin .mul (.bin .add x x) x, s!"(({slot 1} + {slot 2}) * {slot 3})")
+      , (.bin .sub x (.bin .sub x x), s!"({slot 1} - ({slot 2} - {slot 3}))")
+      , (.bin .and (.bin .or a b) (.not a), "((TRUE OR FALSE) AND (NOT TRUE))")
+      , (.not (.isNull a), "(NOT (TRUE IS NULL))")
+      , (.isNull (.not a), "((NOT TRUE) IS NULL)")
+      , (.not (.inList x p [p]), s!"(NOT ({slot 1} IN ({slot 2}, {slot 3})))") ]
+    for (expr, sql) in cases do
+      let (pieces, params) := assignSlots (emitExpr expr)
+      expect (renderPiecesWith d pieces == sql) s!"Unexpected precedence: {sql}"
+      expect (parseRenderedExpr d sql params == some expr) s!"Parse-back failed: {sql}"
+    for bad in [s!"{slot 2}", s!"({slot 1} + {slot 1})", "TRUE OR FALSE", "TRUE FALSE"] do
+      expect ((parseRenderedExpr d bad (if bad.startsWith "TRUE" then [] else [p, p])).isNone)
+        s!"Accepted malformed expression: {bad}"
+    expect ((parseRenderedExpr d (slot 1) []).isNone) "Missing parameter"
+    expect ((parseRenderedExpr d "TRUE" [p]).isNone) "Unused parameter"
+
 -- `NOT` binds more loosely than `IS NULL`, comparisons, and `IN`, so it needs its own parentheses
 private def testNotPrecedence : IO Unit := do
   let flags : Table "flags" [.int "id" .primaryKey, .nullBool "a"] := {}
@@ -719,6 +743,12 @@ private def testDriverChecks : IO Unit := do
   -- The statement cache is bounded and evicts the least recently used statement
   db.createTable (createTable items)
   let page (n : Nat) := fromTable items |>.limit n |>.selectAll
+  let max := 9223372036854775807
+  let _ ← db.query (page max)
+  let before ← db.cacheStats
+  expectThrows (db.query (page (max + 1))) "LIMIT overflow"
+  expectThrows (db.query (fromTable items |>.limitOffset 1 (max + 1) |>.selectAll)) "OFFSET overflow"
+  expect ((← db.cacheStats) == before) "Overflow rejected before preparation"
   for n in List.range (maxCachedStatements + 10) do
     let _ ← db.query (page (n + 1))
     let _ ← db.query (page 0)
@@ -734,13 +764,22 @@ private def testSchemaVerification : IO Unit := do
   let db ← Database.openMemory
   let keyed : Table "keyed" [.int "id" .primaryKey, .text "code" .unique] := {}
   let verify : IO Bool := return (← db.verifyTableSchema keyed).isOk
+  let _ ← db.execRaw { sql := "CREATE TABLE keyed (id INTEGER PRIMARY KEY, code TEXT UNIQUE NOT NULL)" }
+  let called ← IO.mkRef false
+  expectThrows (db.withVerifiedTable keyed fun _ => called.set true) "Non-STRICT table"
+  expect (!(← called.get)) "Failed verification must prevent execution"
+  let _ ← db.execRaw { sql := "DROP TABLE keyed" }
   -- INTEGER PRIMARY KEY never stores NULL, so verification and migration both accept it without NOT NULL
   let _ ← db.execRaw { sql := "CREATE TABLE keyed (id INTEGER PRIMARY KEY, code TEXT NOT NULL) STRICT" }
   expect (!(← verify)) "A missing UNIQUE must be reported"
   let _ ← db.execRaw { sql := "CREATE UNIQUE INDEX partial_code ON keyed (code) WHERE id > 1" }
   expect (!(← verify)) "A partial index does not make a column UNIQUE"
+  let _ ← db.execRaw { sql := "CREATE UNIQUE INDEX composite ON keyed (code, id)" }
+  expect (!(← verify)) "A composite index does not make one column UNIQUE"
   db.createIndex (createIndex keyed "keyed_code" ["code"] (unique := true))
   expect (← verify) "A unique index backs a UNIQUE column"
+  db.withVerifiedTable keyed fun _ => called.set true
+  expect (← called.get) "Successful verification runs the action"
   let _ ← db.execRaw { sql := "DROP TABLE keyed" }
   let _ ← db.execRaw { sql := "CREATE TABLE keyed (id INTEGER PRIMARY KEY, code TEXT UNIQUE NOT NULL) STRICT" }
   expect (← verify) "A UNIQUE constraint backs a UNIQUE column"
@@ -1106,6 +1145,7 @@ def main : IO Unit := do
   testAggregateValidity
   testMigrationPlanner
   testForeignKeyAndIndexSql
+  testRenderedExpressions
   testNotPrecedence
   testSqliteExecution
   testDriverChecks

@@ -12,3 +12,4 @@ import Leanquill.Parse
 import Leanquill.Migrate
 import Leanquill.Query
 import Leanquill.Proofs
+import Leanquill.Checks

@@ -134,6 +134,8 @@ def dropIndex (sess : Session) (q : DropIndexQuery) : IO Unit := do
 /-- Execute a typed `SELECT` query and decode every row into `Row out`. -/
 def query {sc : Scope} {out : Schema} (sess : Session) (q : SelectQuery sc out) :
     IO (List (Row out)) := do
+  unless q.raw.limitOffset.all LimitOffset.inBounds do
+    throw (.userError "LIMIT or OFFSET exceeds Int64 range")
   let compiled ← compileOrThrow q.compile
   runCachedRows sess compiled out
 
@@ -335,7 +337,7 @@ private def enforcedUniqueColumns (sess : Session) (tableName : String) : IO (Li
     | [col] => some col
     | _ => none
 
-/-- Verify at startup that a live SQLite table matches a declared `Table` schema via `PRAGMA table_info`,
+/-- Verify at startup that a live STRICT SQLite table matches a declared `Table` schema via `PRAGMA table_info`,
 `PRAGMA index_list`, and `PRAGMA foreign_key_list`. A declared `UNIQUE` column may be backed by a
 constraint or by a separate unique index. Undeclared `UNIQUE` constraints are not reported. An
 `INTEGER PRIMARY KEY` never stores `NULL`, so its `NOT NULL` is not compared. -/
@@ -370,10 +372,15 @@ def verifyTableSchema {name : String} {s : Schema} (sess : Session) (_t : Table 
       let expPk := exp.constraint == .primaryKey
       if apk != expPk then
         return .error s!"Table '{name}.{aname}' PRIMARY KEY mismatch: expected {expPk}, found {apk}"
+    let flags ← pragmaRows sess ("PRAGMA table_list(" ++ quoteIdent name ++ ")") fun row => do
+      return (← row.columnText 0, (← row.columnInt64 5) == 1)
+    -- Unqualified SQLite names resolve to temp before main. Fail closed for ambiguous attachments.
+    let strict := (flags.lookup "temp" <|> flags.lookup "main").getD (flags.all (·.2) && !flags.isEmpty)
     let uniques ← sess.enforcedUniqueColumns name
-    for exp in s do
-      if exp.constraint == .unique && !uniques.contains exp.name then
-        return .error s!"Table '{name}.{exp.name}' UNIQUE mismatch: no UNIQUE constraint or index covers the column"
+    unless s.storageMatches strict uniques do
+      if !strict then return .error s!"Table '{name}' is not STRICT"
+      let missing := s.filter (fun c => c.constraint == .unique && !uniques.contains c.name)
+      return .error s!"Table '{name}' lacks UNIQUE constraints or indexes for {missing.map (·.name)}"
     let fks ← try sess.foreignKeys name catch err => return .error (toString err)
     for exp in s do
       let live := fks.lookup exp.name
@@ -642,6 +649,14 @@ def execRaw (db : Database) (raw : RawSql) : IO Int64 :=
 
 def queryRaw (db : Database) (raw : RawSql) (out : Schema) : IO (List (Row out)) :=
   db.withSession (·.queryRaw raw out)
+
+/-- Hold the connection lock across schema verification and the dependent statements. -/
+def withVerifiedTable {name : String} {s : Schema} (db : Database) (t : Table name s)
+    (action : Session → IO α) : IO α :=
+  db.withSession fun sess => do
+    match ← sess.verifyTableSchema t with
+    | .ok () => action sess
+    | .error msg => throw (.userError msg)
 
 def verifyTableSchema {name : String} {s : Schema} (db : Database) (t : Table name s) :
     IO (Except String Unit) :=

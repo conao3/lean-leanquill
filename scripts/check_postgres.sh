@@ -36,4 +36,5 @@ if ! diff -u "$work/expected.txt" "$work/actual.txt"; then
   cat "$work/stderr.txt" >&2
   exit 1
 fi
+env -u PGOPTIONS -u PGSERVICE DATABASE_URL="host=$work/socket port=5432 user=leanquill dbname=postgres" lake -d postgres test
 echo "PostgreSQL $(cat "$work/data/PG_VERSION"): $(grep -c '^-- ' "$work/expected.txt") checks passed."

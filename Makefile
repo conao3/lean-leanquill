@@ -47,3 +47,4 @@ check-stack:
 		scripts/check_postgres.sh scripts/EmitPostgres.lean \
 		.github/workflows/ci.yml .github/workflows/actions.lock >/dev/null
 	cmp lean-toolchain audit/lean-toolchain
+	cmp lean-toolchain postgres/lean-toolchain

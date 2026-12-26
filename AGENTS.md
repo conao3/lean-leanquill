@@ -1,6 +1,6 @@
 # AGENTS.md
 
-`conao3/lean-leanquill` (`leanquill`, Lean modules `Leanquill` and `LeanquillSqlite`) is a typed SQL query builder and proved SQL compiler for Lean 4 (`v4.35.0`). SQLite has proofs and live execution; the PostgreSQL dialect is compile-only in Lean (proofs, no driver), and its emitted SQL is executed against a temporary PostgreSQL server by `scripts/check_postgres.sh`.
+`conao3/lean-leanquill` (`leanquill`, Lean modules `Leanquill` and `LeanquillSqlite`) is a typed SQL query builder and proved SQL compiler for Lean 4 (`v4.35.0`). The optional `postgres/` Lake package provides `LeanquillPostgres` execution through libpq. Both the driver and emitted SQL are tested against a temporary PostgreSQL server by `scripts/check_postgres.sh`.
 
 ## Repository Layout and Boundaries
 

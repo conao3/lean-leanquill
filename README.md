@@ -20,6 +20,7 @@
   <a href="#quickstart">Quickstart</a> |
   <a href="#proved-compiler-guarantees">Proved guarantees</a> |
   <a href="#sqlite-driver">SQLite driver</a> |
+  <a href="#postgresql-driver">PostgreSQL driver</a> |
   <a href="#schema-migrations">Migrations</a> |
   <a href="#sql-dialects">Dialects</a> |
   <a href="#name">Name</a> |
@@ -27,7 +28,7 @@
   <a href="https://sample.conao3.com/leanquill/">Live demo</a>
 </p>
 
-Hand-written SQL strings drift from table definitions: misspelled column names silently turn into string literals under SQLite's double-quote quirk, `LEFT JOIN` columns produce unexpected `NULL` values at runtime, and parameter slots fall out of sync with bound values. `leanquill` checks table schemas, column types (`Int64`, `String`, `Bool`), nullability, and `LEFT JOIN` null lifting at compile time. It compiles queries to parameterized SQL with Lean 4 proofs over SQL emission, parameter binding, row encoding/decoding, and schema migration planning, then executes them against SQLite `STRICT` tables through [leansqlite](https://github.com/leanprover/leansqlite). The same compiler and proofs cover a PostgreSQL dialect, which `leanquill` compiles but does not execute, because it has no PostgreSQL driver. `make check` runs the compiled PostgreSQL statements against a temporary PostgreSQL server.
+Hand-written SQL strings drift from table definitions: misspelled column names silently turn into string literals under SQLite's double-quote quirk, `LEFT JOIN` columns produce unexpected `NULL` values at runtime, and parameter slots fall out of sync with bound values. `leanquill` checks table schemas, column types (`Int64`, `String`, `Bool`), nullability, and `LEFT JOIN` null lifting at compile time. It compiles queries to parameterized SQL with Lean 4 proofs over SQL emission, parameter binding, row encoding/decoding, and schema migration planning, then executes them against SQLite `STRICT` tables through [leansqlite](https://github.com/leanprover/leansqlite). The optional `LeanquillPostgres` package executes PostgreSQL queries through libpq using the same compiler and proofs. `make check` runs the compiled PostgreSQL statements against a temporary PostgreSQL server.
 
 An interactive browser demo compiling typed SQL queries with `leanquill` is maintained in [conao3/sample](https://github.com/conao3/sample) and served at https://sample.conao3.com/leanquill/.
 
@@ -115,7 +116,7 @@ git = "https://github.com/conao3/lean-leanquill"
 rev = "v0.3.0"
 ```
 
-The package exports 2 `lean_lib` targets:
+The root package exports 2 `lean_lib` targets:
 
 - `Leanquill`: pure Lean 4 core (`Init` and `Std` only, no `SQLite` or `Lean` compiler imports).
 - `LeanquillSqlite`: SQLite execution driver importing only `Leanquill` and `SQLite.LowLevel` from `leansqlite` (`v4.35.0`).
@@ -234,7 +235,7 @@ The pure core proves the following universal theorems over all valid inputs:
 These components sit outside the Lean proofs. The SQLite parts are covered by integration tests in [TestMain.lean](TestMain.lean), and the PostgreSQL part by [scripts/check_postgres.sh](scripts/check_postgres.sh):
 
 - SQLite 3.51.1's SQL parser, query executor, and `STRICT` table enforcement bundled in `leanprover/leansqlite`.
-- PostgreSQL's parser and executor.
+- PostgreSQL's parser, executor, libpq and the [native driver bindings](postgres/driver.c).
 - The model of SQLite `ALTER TABLE` behavior in `applyMigrationOp` (which columns can be added or dropped in place) and the model of the row copy in `rebuildRow`.
 - The `migrateTable` steps around a rebuild: suspending and checking foreign keys, and recreating indexes and triggers.
 - `SQLite.LowLevel` C FFI bindings (1-based parameter binding and 0-based column reads).
@@ -249,7 +250,8 @@ These components sit outside the Lean proofs. The SQLite parts are covered by in
 - Prepared-statement cache keyed by compiled SQL text, reusing statements via `reset` and `clearBindings`. It keeps the 256 most recently used statements per connection.
 - Typed execution helpers for `INSERT ... RETURNING`, `ON CONFLICT (...) DO NOTHING`, `ON CONFLICT (...) DO UPDATE SET ...`, `UPDATE ... RETURNING`, `DELETE ... RETURNING`, `CREATE TABLE ... STRICT`, `CREATE INDEX`, and `DROP INDEX`.
 - `Database.enableForeignKeys` to enforce declared foreign keys on the connection.
-- `Database.verifyTableSchema` to validate existing SQLite tables against `Table` definitions using `PRAGMA table_info`, `PRAGMA index_list`, and `PRAGMA foreign_key_list`. A declared `UNIQUE` column must be backed by a constraint or a unique index.
+- `Database.verifyTableSchema` to validate existing SQLite tables against `Table` definitions using SQLite metadata. Verification requires `STRICT` via `PRAGMA table_list`. Each declared `UNIQUE` column needs a single-column constraint or an unconditional single-column unique index. Extra unique indexes are allowed.
+- `db.withVerifiedTable items fun session => ...` holds the connection lock while checking the table and running the callback. A mismatch prevents the callback from running. Ordinary queries do not inspect the schema automatically.
 - `Database.migrateTable` to bring a live table to its declared schema (see [Schema migrations](#schema-migrations)).
 - `RawSql` (`execRaw` / `queryRaw`) as an explicit escape hatch outside the compiler proof boundary for SQLite syntax not covered by the builder. The number of parameters must match the SQL text, because SQLite would read a missing one as `NULL`.
 
@@ -278,6 +280,22 @@ When it replaces a table, `migrateTable` also handles what SQLite would otherwis
 
 SQLite stores `Bool` as `INTEGER`, so a change between `Int64` and `Bool` is not detected. Live tables with other column types, composite keys, multi-column `UNIQUE` constraints, generated columns, `ON UPDATE` actions, or `ON DELETE SET DEFAULT` are reported as errors. Default values, `CHECK` constraints, and separately created indexes are not compared, and a rebuild drops defaults and `CHECK` constraints because a `Schema` cannot declare them.
 
+## PostgreSQL driver
+
+The [postgres](postgres/) Lake package requires PostgreSQL client development files and `pg_config` on PATH. Run `lake -d postgres build` from this checkout. A Lake consumer can require `leanquill_postgres` from the local `postgres/` directory and import `LeanquillPostgres` in a native executable.
+
+This example uses the quickstart's `items` and `Item` to read an existing PostgreSQL table.
+
+```lean4
+def loadItems (url : String) : IO (List Item) :=
+  LeanquillPostgres.withTransaction url fun session =>
+    session.queryAs (fromTable items |>.selectAll)
+```
+
+`withConnection` scopes a connection without starting a transaction. `withTransaction` uses a fresh connection, commits on success and rolls back on exceptions. Use the supplied session only inside the callback. `session.run query.toRaw` compiles DDL and writes and returns the command tag and text rows. `session.query` decodes typed rows and `session.queryAs` applies `FromRow`. The driver binds `$1` through `$N` in order with `PQexecParams`, including type information for NULLs. It rejects NUL bytes and out-of-range integer results. Server errors include the SQLSTATE when available.
+
+Run `lake -d postgres test` for offline tests. Setting `DATABASE_URL` also runs temporary-table integration tests on that connection. `make check-postgres` starts its own disposable server and runs both the driver tests and SQL fixtures.
+
 ## SQL dialects
 
 Every query type has `compileFor`, for example `query.compileFor .postgres`; `compile` is `compileFor .sqlite`.
@@ -290,9 +308,13 @@ Every query type has `compileFor`, for example `query.compileFor .postgres`; `co
 | Maximum parameters | 32766 | 65535 |
 | Compiler proofs | Yes | Yes |
 | Emitted SQL tested on a live server | Yes | Yes, in `make check` |
-| Execution from Lean | Yes, `LeanquillSqlite` | No driver |
+| Execution from Lean | Yes, `LeanquillSqlite` | Yes, `LeanquillPostgres` |
 
-The proofs cover the emitted text, not PostgreSQL's behavior. [scripts/check_postgres.sh](scripts/check_postgres.sh) executes compiled statements on a temporary PostgreSQL server and compares the returned rows. It covers representative statements, not every query the builder can produce.
+Both drivers check that typed SELECT limits and offsets fit signed 64-bit integers before execution. `LimitOffset.inBounds_iff`, `checkedInt64_exact` and `Schema.storageMatches_iff` specify the bounds, exact conversion and SQLite storage checks.
+
+`parseRenderedExpr dialect sql params` reads the compiler's fully parenthesized expression syntax. It restores contiguous parameter slots, rejects trailing tokens and distinguishes expressions such as `(NOT (TRUE IS NULL))` and `((NOT TRUE) IS NULL)`.
+
+The proofs cover emitted SQL. Database behavior is tested separately. [scripts/check_postgres.sh](scripts/check_postgres.sh) executes compiled statements on a temporary PostgreSQL server and compares the returned rows. It covers representative statements, not every query the builder can produce.
 
 For PostgreSQL migrations, call `planTableMigration` with the current and target schemas, compile each operation with `compileMigrationOpFor .postgres`, and run the statements in one transaction. PostgreSQL refuses to drop a table that other tables reference, and a rebuild does not recreate indexes, triggers, or privileges.
 
