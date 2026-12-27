@@ -90,7 +90,7 @@
               pkgs.jq
               pkgs.python3
               pkgs.postgresql
-              inputs.leankeel.packages.${system}.default
+              (inputs.leankeel.packages.${system}.default.overrideAttrs { doCheck = false; })
               config.treefmt.build.wrapper
             ];
           };
