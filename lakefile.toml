@@ -8,7 +8,7 @@ testDriver = "leanquill_test"
 [[require]]
 name = "leansqlite"
 git = "https://github.com/leanprover/leansqlite"
-rev = "v4.35.0"
+rev = "v4.37.0"
 
 [[lean_lib]]
 name = "Leanquill"

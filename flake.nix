@@ -8,7 +8,7 @@
     leankeel.url = "github:conao3/rust-leankeel";
     leankeel.inputs.nixpkgs.follows = "nixpkgs";
     leansqlite = {
-      url = "github:leanprover/leansqlite/v4.35.0";
+      url = "github:leanprover/leansqlite/v4.37.0";
       flake = false;
     };
   };
@@ -90,6 +90,7 @@
               pkgs.jq
               pkgs.python3
               pkgs.postgresql
+              pkgs.postgresql.pg_config
               (inputs.leankeel.packages.${system}.default.overrideAttrs { doCheck = false; })
               config.treefmt.build.wrapper
             ];
